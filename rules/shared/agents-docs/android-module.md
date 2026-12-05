@@ -34,8 +34,8 @@
 
 ## 3. 禁止本地编译
 
-- **先抄再改**：新模块不得从零手搓 CI/构建/签名。以 `~/projects/melody-unlock-xposed/` 为模板整份复制 —— `.github/workflows/dynaudio.yml`（含 `actions/cache` 固定 key 缓存 keystore）、`dynaudio/build.sh`（keystore 缺失才 `keytool -genkeypair`，私有仓库明文 alias/口令）、`module/META-INF/`；只改模块名/路径/artifact 名，差异逐条写进 handoff。
-- 签名必须跨构建固定（cache 或仓库内 keystore）；每次 CI 新建密钥 = 换签名 = 必须卸载重装 = 用户要重新启用模块，视为严重缺陷。
+- **禁止手搓**：workflow 与构建/签名/安装脚本**不得自己写任何一行**。整份复制 `~/projects/melody-unlock-xposed/.github/workflows/dynaudio.yml` 与 `dynaudio/build.sh`，只做路径/包名/模块名/artifact 名的机械替换；有例外逐行写明理由并记进 handoff。
+- 签名必须跨构建固定（模板里的 `actions/cache` + keystore 缺失才生成已做到）；每次 CI 新建密钥 = 换签名 = 必须卸载重装 = 用户要重新启用模块，视为严重缺陷。
 
 - APK 一律 **GitHub Actions 出包**（私有仓库）；本地只写源码 + `build.sh` + workflow。
 - 流程：`git push` → `gh run watch`（或 `ci.sh`）→ `gh run download` 取 artifact → `rsh host-android 'cat > /data/local/tmp/x.apk'` → `pm install -r --user 0`。
