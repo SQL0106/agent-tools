@@ -11,8 +11,9 @@
 #   AGENT_TOOLS_BIN   安装目录（默认 ~/.local/bin；旧名 SSHKIT_BIN 兼容）
 #   AGENT_TOOLS_SKILL 技能目录（默认 ~/.config/opencode/skills/session-search）
 #
-# 幂等：已指向本仓的 symlink 不会重复处理；旧文件备份到
+# 幂等：已指向本仓的 symlink 不会重复处理（也不产生备份）；旧文件备份到
 #   <安装目录>/.bak-agent-tools-<YYYYMMDD>/（不进仓库、不提交）。
+# 备份目录/同名项已存在时自动改用 -2、-3…… 唯一目录，绝不覆盖或删除。
 set -eu
 
 SRC=$(cd "$(dirname "$0")" && pwd)
@@ -43,16 +44,41 @@ CHANGED=0
 say() { printf '%s\n' "$*"; }
 drift() { DRIFT=1; }
 
-# 备份一个已存在的非本仓文件/链接
+# 为一个待备份项选择备份目录，保证不覆盖、不冲突：
+#   - 基准目录不存在 → 直接用基准
+#   - 基准目录存在且其中没有同名项 → 复用基准
+#   - 否则（基准不是目录，或基准里已有同名项，可能是普通文件/目录/断链）
+#     → 依次尝试 <base>-2、<base>-3……，用第一个不存在的目录
+# 同名项只表示里面已有东西；已有目录绝不删除、绝不覆盖。
+bak_dir_for() {
+    base=$1
+    nm=$2
+    if [ ! -e "$base" ] && [ ! -L "$base" ]; then
+        printf '%s\n' "$base"
+    elif [ -d "$base" ] && [ ! -e "$base/$nm" ] && [ ! -L "$base/$nm" ]; then
+        printf '%s\n' "$base"
+    else
+        i=2
+        while [ -e "$base-$i" ] || [ -L "$base-$i" ]; do
+            i=$((i + 1))
+        done
+        printf '%s\n' "$base-$i"
+    fi
+}
+
+# 备份一个已存在的非本仓文件/链接：$1 = 目标路径，$2 = 备份基准目录
 backup_one() {
-    # $1 = 目标路径
+    dst=$1
+    base=$2
+    nm=${dst##*/}
+    bdir=$(bak_dir_for "$base" "$nm")
     if [ "$DRY" = 1 ]; then
-        say "  备份: $1 -> $BAK/"
+        say "  备份: $dst -> $bdir/"
         return 0
     fi
-    mkdir -p "$BAK"
-    mv -f "$1" "$BAK/"
-    say "  备份: $1 -> $BAK/"
+    mkdir -p "$bdir"
+    mv -f "$dst" "$bdir/"
+    say "  备份: $dst -> $bdir/"
 }
 
 # 安装一个 symlink：$1 = 源，$2 = 目标，$3 = 展示名，$4 = 可选备份目录
@@ -74,17 +100,14 @@ link_one() {
     fi
     if [ "$DRY" = 1 ]; then
         if [ -e "$dst" ] || [ -L "$dst" ]; then
-            say "  备份: $dst -> $bdir/"
+            backup_one "$dst" "$bdir"
         fi
         say "  链接: $label -> $src"
         return 0
     fi
     mkdir -p "$(dirname "$dst")"
     if [ -e "$dst" ] || [ -L "$dst" ]; then
-        BAK_SAVED=$BAK
-        BAK=$bdir
-        backup_one "$dst"
-        BAK=$BAK_SAVED
+        backup_one "$dst" "$bdir"
     fi
     ln -s "$src" "$dst"
     say "  链接: $label -> $src"

@@ -36,4 +36,11 @@ ok "sudo-run --check (rc=$rc)"
 bad_state=$(printf '%s\n' "$out" | sed -n 's/^SUDO_PASS *: *//p' | grep -vE '^(已设置（env）|未设置)$')
 [ -z "$bad_state" ] && ok "sudo-run 未打印口令值" || bad "sudo-run 输出含未预期值: $bad_state"
 
+# install.sh 备份冲突回归（假 HOME，不碰真实目录）
+if "$SRC/tests/install-backup.sh"; then
+    ok "install.sh 备份冲突回归"
+else
+    bad "install.sh 备份冲突回归"
+fi
+
 exit "$fail"
