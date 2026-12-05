@@ -30,6 +30,7 @@
 - `lspctl`（`/data/adb/modules/zygisk_lsposed/lspctl`）依赖 Android runtime 与开发者模式，realme/Android 17 实测不可用；它自述也「不是稳定控制协议，别拿来做无人值守集成」。不要把它当常规入口，更不要拿它代用户启用。
 - agent **禁止**改 `/data/adb/lspd/config/modules_config.db`，禁止任何「自动启用」手段；禁止擅自 `pm install`/`pm uninstall` 任何应用（包括管理器、依赖、调试工具）。
 - 交付时只写「用户自己怎么打开管理器」，不替用户点、不替用户装。
+- 真机验证：需要用户点一下时**只提示一次**（如「启用一下模块」）；禁止自动轮询等启用，禁止用 `am start`/`force-stop` 替用户拉起或强停 App，也不替用户点 UI。用户会配合，不要把「他没马上点」当成阻塞去绕。
 
 ## 3. 禁止本地编译
 
