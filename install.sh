@@ -1,48 +1,151 @@
 #!/bin/sh
-# 安装 sshkit 到 ~/.local/bin，并按需配置常驻 ssh-agent。
+# agent-tools install.sh — 把本仓 bin/* 以符号链接装进 ~/.local/bin，
+# 并按需安装技能目录与常驻 ssh-agent。
 #
-#   ./install.sh              # 只装四个工具（rsh / wsh / sess / ssh-unlock）
-#   ./install.sh --agent      # 额外装并启用 systemd user unit ssh-agent.service
+#   ./install.sh               # 装全部工具（symlink；同名旧文件先备份）
+#   ./install.sh --dry-run     # 只打印将做什么，不改动
+#   ./install.sh --check       # 只检查是否已一致，不改动（一致 exit 0）
+#   ./install.sh --agent       # 额外装 systemd user unit ssh-agent.service
 #
-# 幂等：重复执行只会覆盖同名的 sshkit 工具。
+# 环境变量：
+#   AGENT_TOOLS_BIN   安装目录（默认 ~/.local/bin；旧名 SSHKIT_BIN 兼容）
+#   AGENT_TOOLS_SKILL 技能目录（默认 ~/.config/opencode/skills/session-search）
+#
+# 幂等：已指向本仓的 symlink 不会重复处理；旧文件备份到
+#   <安装目录>/.bak-agent-tools-<YYYYMMDD>/（不进仓库、不提交）。
 set -eu
 
 SRC=$(cd "$(dirname "$0")" && pwd)
-DEST="${SSHKIT_BIN:-$HOME/.local/bin}"
+DEST=${AGENT_TOOLS_BIN:-${SSHKIT_BIN:-$HOME/.local/bin}}
+SKILL_SRC=$SRC/skills/session-search
+SKILL_DEST=${AGENT_TOOLS_SKILL:-$HOME/.config/opencode/skills/session-search}
+STAMP=$(date +%Y%m%d)
+BAK=$DEST/.bak-agent-tools-$STAMP
+
+DRY=0
+CHECK=0
 AGENT=0
 for a in "$@"; do
-    case "$a" in
+    case $a in
+        --dry-run) DRY=1 ;;
+        --check) CHECK=1 ;;
         --agent) AGENT=1 ;;
-        -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
-        *) echo "未知参数: $a" >&2; exit 2 ;;
+        -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+        *) echo "未知参数: $a（试试 --help）" >&2; exit 2 ;;
     esac
 done
 
-mkdir -p "$DEST"
-for f in rsh rshc wsh sess ssh-unlock; do
-    install -m 0755 "$SRC/bin/$f" "$DEST/$f"
+[ "$DRY" = 1 ] && [ "$CHECK" = 1 ] && { echo "--dry-run 与 --check 不能同时用" >&2; exit 2; }
+
+DRIFT=0
+CHANGED=0
+
+say() { printf '%s\n' "$*"; }
+drift() { DRIFT=1; }
+
+# 备份一个已存在的非本仓文件/链接
+backup_one() {
+    # $1 = 目标路径
+    if [ "$DRY" = 1 ]; then
+        say "  备份: $1 -> $BAK/"
+        return 0
+    fi
+    mkdir -p "$BAK"
+    mv -f "$1" "$BAK/"
+    say "  备份: $1 -> $BAK/"
+}
+
+# 安装一个 symlink：$1 = 源，$2 = 目标，$3 = 展示名，$4 = 可选备份目录
+link_one() {
+    src=$1; dst=$2; label=$3; bdir=${4:-$BAK}
+    want=$(readlink "$dst" 2>/dev/null || true)
+    if [ -L "$dst" ] && [ "$want" = "$src" ]; then
+        say "  一致: $label -> $src"
+        return 0
+    fi
+    if [ "$CHECK" = 1 ]; then
+        if [ -e "$dst" ] || [ -L "$dst" ]; then
+            say "  不一致: $label（当前: ${want:-普通文件}）应为 -> $src"
+        else
+            say "  未安装: $label 应为 -> $src"
+        fi
+        drift
+        return 0
+    fi
+    if [ "$DRY" = 1 ]; then
+        if [ -e "$dst" ] || [ -L "$dst" ]; then
+            say "  备份: $dst -> $bdir/"
+        fi
+        say "  链接: $label -> $src"
+        return 0
+    fi
+    mkdir -p "$(dirname "$dst")"
+    if [ -e "$dst" ] || [ -L "$dst" ]; then
+        BAK_SAVED=$BAK
+        BAK=$bdir
+        backup_one "$dst"
+        BAK=$BAK_SAVED
+    fi
+    ln -s "$src" "$dst"
+    say "  链接: $label -> $src"
+    CHANGED=1
+}
+
+say "安装目录: $DEST"
+say "工具来源: $SRC/bin"
+say ""
+
+for f in "$SRC"/bin/*; do
+    [ -f "$f" ] || continue
+    n=${f##*/}
+    case $n in
+        *.bak|*.bak-*|*~|__pycache__) continue ;;
+    esac
+    link_one "$f" "$DEST/$n" "$n"
 done
-echo "已安装到 $DEST: rsh rshc wsh sess ssh-unlock"
+
+if [ -d "$SKILL_SRC" ]; then
+    say ""
+    say "技能: $SKILL_DEST"
+    link_one "$SKILL_SRC" "$SKILL_DEST" "session-search (skill)" \
+        "$HOME/.config/opencode/skills/.bak-agent-tools-$STAMP"
+fi
+
+if [ "$CHECK" = 1 ]; then
+    say ""
+    if [ "$DRIFT" = 1 ]; then
+        say "结果: 有未一致项（跑 ./install.sh 安装）"
+        exit 1
+    fi
+    say "结果: 已全部一致"
+    exit 0
+fi
+
+if [ "$DRY" = 1 ]; then
+    say ""
+    say "（--dry-run：以上未做任何改动）"
+    exit 0
+fi
 
 case ":$PATH:" in
     *":$DEST:"*) ;;
-    *) echo "提示: $DEST 不在 PATH 里，请把它加进 shell 配置" ;;
+    *) say "提示: $DEST 不在 PATH 里，请把它加进 shell 配置" ;;
 esac
 
 if [ "$AGENT" = 1 ]; then
     if ! command -v systemctl >/dev/null 2>&1; then
-        echo "跳过 --agent：没有 systemd" >&2
+        say "跳过 --agent：没有 systemd" >&2
         exit 0
     fi
     mkdir -p "$HOME/.config/systemd/user"
     install -m 0644 "$SRC/systemd/ssh-agent.service" "$HOME/.config/systemd/user/ssh-agent.service"
     systemctl --user daemon-reload
     systemctl --user enable --now ssh-agent
-    echo "已启用 ssh-agent: socket = $HOME/.ssh/agent.sock"
-    echo "若是新机器，还需在你的 shell 配置里设置（密钥有口令时需要）："
-    echo "  export SSH_ASKPASS=\"\$HOME/.ssh/askpass.sh\""
-    echo "  export SSH_ASKPASS_REQUIRE=force"
-    echo "  ssh-unlock"
+    say "已启用 ssh-agent: socket = $HOME/.ssh/agent.sock"
+    say "若私钥有口令，shell 配置里需要："
+    say "  export SSH_ASKPASS=\"\$HOME/.ssh/askpass.sh\""
+    say "  export SSH_ASKPASS_REQUIRE=force"
+    say "  ssh-unlock"
 fi
 
 cat <<'EOF'

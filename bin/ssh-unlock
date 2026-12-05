@@ -1,6 +1,10 @@
 #!/bin/sh
 # 幂等地把 ssh 私钥载入常驻 ssh-agent（供 ssh/scp/git 免口令使用）。
 # 不落盘任何口令：凭据只从当前环境的 $SSH_PASS 取。
+case "${1:-}" in
+    -h|--help) sed -n '2,3p' "$0"; exit 0 ;;
+esac
+
 SOCK="$HOME/.ssh/agent.sock"
 KEY="$HOME/.ssh/Keys/id_ed25519"
 

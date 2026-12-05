@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# oc-update.sh — 一键更新 opencode 本体 + 全部插件（跨机通用：aarch64 / x86_64）
+#
+# 本体走 opencode v2 的 npm 分发通道（内置 `opencode upgrade` 在代理环境下常超时失败）：
+#   元数据: https://opencode.ai/update/api/latest/cli/npm -> {"version":"2.1.1","metadata":{"package":"@opencode/cli"}}
+#   包    : @opencode/cli-<os>-<arch>（aarch64=linux-arm64，x86_64=linux-x64）
+#   附件  : https://registry.npmjs.org/@opencode/cli-<target>/-/cli-<target>-<ver>.tgz
+#   归档内: package/bin/opencode -> 安装到 ~/.opencode/bin/opencode
+#
+# 两种安装形态自动识别：
+#   * npm 全局（x86_64 主机：/usr/local/bin/opencode -> ../lib/node_modules/@opencode/cli/bin/opencode.exe）→ sudo npm i -g
+#   * 独立二进制（ARM64 主机：/usr/local/bin/opencode 是 ~/.opencode/bin 的符号链接）→ 下 tgz 原子替换
+# 升级后会回读 `command -v opencode` 的真实版本：若 PATH 上还有更旧的重复安装，会明确报出来
+# （x86_64 主机踩过：~/.opencode/bin/opencode 2.0.32 排在 PATH 前面，npm 已升到 2.1.1 但命令还是旧的）。
+set -uo pipefail
+
+case "${1:-}" in
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+esac
+
+META_URL="https://opencode.ai/update/api/latest/cli/npm"
+WORK="${OC_UPDATE_WORK:-$HOME/.agent-oc}"
+NPM_GLOBAL_DIR="/usr/local/lib/node_modules/@opencode/cli"
+
+# 安装目标（同一份脚本跨机自适配，可用 OC_BIN 强制指定）：
+#   * ~/.opencode/bin/opencode 存在，或系统里还没有 opencode → 独立二进制（ARM64 主机）
+#   * 否则系统级 /usr/local/bin/opencode 才是生效的那个 → 直接覆盖它（容器 / npm 全局机之外）
+if [ -n "${OC_BIN:-}" ]; then
+    BIN="$OC_BIN"
+elif [ -e "$HOME/.opencode/bin/opencode" ] || [ ! -e /usr/local/bin/opencode ]; then
+    BIN="$HOME/.opencode/bin/opencode"
+else
+    BIN="/usr/local/bin/opencode"
+fi
+SUDO=""
+if [ "$BIN" = "/usr/local/bin/opencode" ] || [ ! -w "$(dirname "$BIN")" ]; then
+    SUDO="sudo"
+fi
+
+log()  { printf '\033[38;5;214m==> %s\033[0m\n' "$*"; }
+warn() { printf '\033[0;31m!!! %s\033[0m\n' "$*" >&2; }
+ver_of() { "$1" --version 2>/dev/null | awk '{print $NF}' | sed 's/^v//'; }
+
+# PATH 上所有 opencode 的真实路径（按 realpath 去重；符号链接指向同一文件时只算一份）
+oc_paths() {
+    type -ap opencode 2>/dev/null | while IFS= read -r p; do readlink -f "$p"; done | awk '!seen[$0]++'
+}
+
+# 打印所有 opencode 安装及其版本
+list_installs() {
+    local p v
+    while IFS= read -r p; do
+        [ -x "$p" ] || continue
+        v="$(ver_of "$p")"
+        printf '      %-58s %s\n' "$p" "${v:-unknown}" >&2
+    done < <(oc_paths)
+}
+
+case "$(uname -m)" in
+    aarch64 | arm64) ARCH=arm64 ;;
+    x86_64 | amd64) ARCH=x64 ;;
+    *) ARCH="$(uname -m)" ;;
+esac
+TARGET="linux-$ARCH"
+
+ACTIVE="$(command -v opencode 2>/dev/null || echo "$BIN")"
+current="$(ver_of "$ACTIVE")"
+log "当前生效的 opencode: ${current:-unknown}  ($ACTIVE)"
+if [ "$(oc_paths | wc -l)" -gt 1 ]; then
+    warn "检测到多个 opencode 安装，PATH 首选的那个决定版本："
+    list_installs
+fi
+
+log "查询最新版本…"
+meta="$(curl -fsSL --retry 3 --connect-timeout 15 "$META_URL" 2>/dev/null || true)"
+latest="$(printf '%s' "$meta" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')"
+
+if [ -z "$latest" ]; then
+    warn "无法获取最新版本（网络问题），跳过本体更新"
+elif [ "$latest" = "$current" ]; then
+    log "本体已是最新（$current）"
+elif [ -d "$NPM_GLOBAL_DIR" ] && command -v npm >/dev/null 2>&1; then
+    log "npm 全局安装模式 -> npm i -g @opencode/cli@$latest"
+    if [ -n "${SUDO_PASS:-}" ]; then
+        printf '%s\n' "$SUDO_PASS" | sudo -S -p '' npm i -g "@opencode/cli@$latest" || warn "npm 安装失败"
+    else
+        sudo npm i -g "@opencode/cli@$latest" || warn "npm 安装失败"
+    fi
+    hash -r 2>/dev/null || true
+    log "本体 -> $(ver_of "$NPM_GLOBAL_DIR/bin/opencode")  (需重启 opencode 才生效)"
+else
+    log "最新版本: $latest   独立二进制模式（$TARGET）"
+    if [ -L "$BIN" ]; then
+        warn "$BIN 是符号链接（指向 $(readlink -f "$BIN")），不覆盖它；本次仅更新插件"
+    else
+        # 缓存策略（2026-10-23 用户要求）：下载产物一律留在 $WORK/cache，
+        # 只有「安装完成且版本校验通过」后才删除 → 掉电/断网/中断后可续传或直接复用，不用重下 200MB。
+        cache="$WORK/cache"
+        mkdir -p "$cache"
+        url="https://registry.npmjs.org/@opencode/cli-$TARGET/-/cli-$TARGET-$latest.tgz"
+        tgz="$cache/cli-$TARGET-$latest.tgz"
+        xd="$cache/x-$latest"
+
+        have_tgz=0
+        if [ -s "$tgz" ] && gzip -t "$tgz" 2>/dev/null; then
+            log "复用已下载的缓存: $tgz ($(du -h "$tgz" 2>/dev/null | cut -f1))——跳过下载"
+            have_tgz=1
+        elif [ -s "$tgz" ]; then
+            warn "缓存不完整（上次可能掉电），断点续传"
+        fi
+
+        log "下载 $url"
+        if [ "$have_tgz" = 1 ] || curl -fL -C - --retry 5 --retry-all-errors --connect-timeout 20 --progress-bar -o "$tgz" "$url"; then
+            rm -rf "$xd"
+            mkdir -p "$xd"
+            if tar -xzf "$tgz" -C "$xd"; then
+                new="$xd/package/bin/opencode"
+                if [ -f "$new" ]; then
+                    # 只保留一份备份（上一版本体）：先清掉更早的备份，避免每次升级堆 200M
+                    find "$WORK" -maxdepth 1 -type f -name 'opencode-backup-*' -delete 2>/dev/null || true
+                    $SUDO cp -f "$BIN" "$WORK/opencode-backup-${current:-old}" 2>/dev/null || true
+                    chmod 755 "$new"
+                    if [ -n "$SUDO" ]; then
+                        $SUDO install -m 755 "$new" "$BIN"
+                    else
+                        mv -f "$new" "$BIN.new"
+                        chmod 755 "$BIN.new"
+                        mv -f "$BIN.new" "$BIN"
+                    fi
+                    installed="$(ver_of "$BIN")"
+                    log "本体已更新 -> ${installed:-unknown}  (需重启 opencode 才生效)"
+                    # 只有装完且校验通过才清缓存
+                    if [ "$installed" = "$latest" ]; then
+                        rm -rf "$cache"
+                        log "安装校验通过（$latest），已清理下载缓存"
+                    else
+                        warn "版本校验不符（期望 $latest，实测 ${installed:-unknown}），缓存保留在 $cache 备查"
+                    fi
+                else
+                    warn "归档中未找到 package/bin/opencode（缓存已保留: $tgz）"
+                fi
+            else
+                warn "解压失败（缓存已保留: $tgz）"
+            fi
+        else
+            warn "下载失败（网络/代理超时），本体仍为 $current；已下载部分保留在 $tgz，下次自动续传"
+        fi
+    fi
+fi
+
+# 升级后校验：命令实际解析到的版本是否已是最新
+hash -r 2>/dev/null || true
+after="$(ver_of "$(command -v opencode 2>/dev/null || echo "$BIN")")"
+if [ -n "$latest" ] && [ "$after" != "$latest" ]; then
+    warn "命令实际版本仍是 ${after:-unknown}（期望 $latest）——PATH 上有更新的副本被更旧的挡住了："
+    list_installs
+    warn "修复：把旧副本改名（如 mv <旧路径> <旧路径>.bak），或建符号链接指向新版"
+fi
+
+log "更新插件…"
+opencode plugin update || warn "opencode plugin update 失败"
+
+# 插件更新会把 dist 里的 3s 硬超时还原，这里幂等重打（含 v2 那份 bundle）
+if [ -f "$HOME/.agent-oc/patch-supermemory-timeout.py" ]; then
+    log "重打 supermemory 超时补丁（3s -> 10s）…"
+    python3 "$HOME/.agent-oc/patch-supermemory-timeout.py" || warn "supermemory 超时补丁失败"
+fi
+
+log "检查插件状态…"
+opencode plugin check || true
+
+log "完成。重启 opencode 后使用新版本。"

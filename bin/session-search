@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+"""session-search — read-only query for the local opencode session DB.
+
+Never writes to the database. Never prints credentials or environment values.
+
+Usage:
+  session-search list [--limit N] [--dir PATH] [--json]
+  session-search search <kw>... [--limit N] [--json]
+  session-search show <session-id> [--seq-from A] [--seq-to B]
+                      [--types text,tool,reasoning] [--max-chars N] [--full] [--json]
+  session-search tree <session-id> [--json]
+"""
+import argparse
+import json
+import os
+import re
+import sqlite3
+import sys
+from datetime import datetime
+
+DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
+
+
+def connect():
+    if not os.path.exists(DB):
+        sys.exit(f"session-search: db not found: {DB}")
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def ts(ms):
+    if not ms:
+        return "-"
+    return datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d %H:%M")
+
+
+def status(s):
+    if s["time_archived"]:
+        return "archived"
+    if s["time_suspended"]:
+        return "suspended"
+    if s["idle_outcome"] == "failed":
+        return "failed"
+    if s["idle_outcome"] == "interrupted":
+        return "interrupted"
+    if s["time_busy"] and (not s["time_idle"] or s["time_busy"] > s["time_idle"]):
+        return "busy"
+    if s["idle_outcome"]:
+        return "idle"
+    return "-"
+
+
+def clip(text, n):
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    if n and len(text) > n:
+        return text[: n - 1] + "…"
+    return text
+
+
+def one_line(text, n):
+    return clip(text, n)
+
+
+def parse_data(raw):
+    try:
+        v = json.loads(raw)
+        return v if isinstance(v, dict) else {}
+    except Exception:
+        return {}
+
+
+def message_text(d):
+    """Best-effort plain text for a session_message row."""
+    t = d.get("text")
+    if t:
+        return str(t)
+    md = d.get("metadata") or {}
+    for k in ("displayText", "notice"):
+        if md.get(k):
+            return str(md[k])
+    content = d.get("content")
+    if isinstance(content, list):
+        out = []
+        for p in content:
+            if isinstance(p, dict):
+                out.append(str(p.get("text") or p.get("name") or ""))
+        return " ".join(x for x in out if x)
+    return ""
+
+
+def flatten(v):
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, dict):
+        for k in ("message", "text", "output", "error"):
+            if v.get(k):
+                return flatten(v[k])
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, list):
+        return " ".join(flatten(x) for x in v if x is not None)
+    return str(v)
+
+
+def part_text(ptype, d):
+    if ptype == "text":
+        return str(d.get("text") or "")
+    if ptype == "reasoning":
+        return str(d.get("text") or "")
+    if ptype == "tool":
+        name = d.get("name") or "tool"
+        st = d.get("state") or {}
+        inp = st.get("input")
+        if isinstance(inp, dict):
+            bits = []
+            for key in ("description", "command", "path", "pattern", "query", "filePath", "url"):
+                if inp.get(key):
+                    bits.append(str(inp[key]))
+            if not bits:
+                bits.append(json.dumps(inp, ensure_ascii=False))
+            arg = " ".join(bits)
+        else:
+            arg = "" if inp is None else str(inp)
+        out = st.get("output") or st.get("error")
+        if not out:
+            content = st.get("content")
+            out = flatten(content)
+        prefix = f"{name}: {arg}" if arg else name
+        if st.get("status") == "error":
+            prefix += "[error]"
+        if out:
+            return prefix + " => " + flatten(out)
+        return prefix
+    return json.dumps(d, ensure_ascii=False)
+
+
+def session_row(con, sid):
+    return con.execute("select * from session_v2 where id=?", (sid,)).fetchone()
+
+
+def print_session_line(s, width=64):
+    print(
+        "%s  %s  %-9s  %-11s  %s  %s"
+        % (
+            ts(s["time_updated"]),
+            s["id"],
+            s["agent"] or "-",
+            status(s),
+            one_line(s["title"] or "(untitled)", width),
+            s["directory"],
+        )
+    )
+
+
+def cmd_list(con, args):
+    sql = "select * from session_v2"
+    params = []
+    if args.dir:
+        sql += " where (directory = ? or directory like ?)"
+        params = [args.dir, args.dir.rstrip("/") + "/%"]
+    sql += " order by time_updated desc limit ?"
+    params.append(args.limit)
+    rows = con.execute(sql, params).fetchall()
+    if args.json:
+        print(json.dumps([dict(r) for r in rows], ensure_ascii=False, indent=1))
+        return
+    for r in rows:
+        print_session_line(r)
+
+
+def is_word_term(t):
+    """Short ASCII tokens (NPU, ASR, npu, usb) should hit on token boundaries."""
+    if not t.isascii():
+        return False
+    return len(t) <= 3 or (t.isupper() and len(t) <= 6)
+
+
+def term_re(t):
+    return re.compile(r"(?<![A-Za-z0-9_])" + re.escape(t) + r"(?![A-Za-z0-9_])", re.I)
+
+
+def matches(text, terms_lower):
+    if not text:
+        return False
+    low = text.lower()
+    for t in terms_lower:
+        if is_word_term(t):
+            if not term_re(t).search(text):
+                return False
+        elif t not in low:
+            return False
+    return True
+
+
+def first_hit(con, sid, terms_lower, maxchars):
+    """Return (kind, seq, label, snippet) for the first matching row."""
+    s = session_row(con, sid)
+    if s and matches(s["title"] or "", terms_lower):
+        return ("title", None, "title", clip(s["title"], maxchars))
+    for m in con.execute(
+        "select seq,type,data from session_message where session_id=? order by seq",
+        (sid,),
+    ):
+        d = parse_data(m["data"])
+        text = message_text(d)
+        if matches(text, terms_lower):
+            return ("message", m["seq"], m["type"], highlight(text, terms_lower, maxchars))
+    for p in con.execute(
+        "select m.seq,m.type,p.type ptype,p.data pdata from session_part p "
+        "join session_message m on m.id=p.message_id where p.session_id=? "
+        "order by m.seq,p.ordinal",
+        (sid,),
+    ):
+        d = parse_data(p["pdata"])
+        text = part_text(p["ptype"], d)
+        if matches(text, terms_lower):
+            return (
+                "part",
+                p["seq"],
+                "%s/%s" % (p["type"], p["ptype"]),
+                highlight(text, terms_lower, maxchars),
+            )
+    return None
+
+
+def find_pos(low, terms_lower):
+    best = -1
+    for t in terms_lower:
+        if is_word_term(t):
+            m = term_re(t).search(low)
+            pos = m.start() if m else -1
+        else:
+            pos = low.find(t)
+        if pos >= 0 and (best < 0 or pos < best):
+            best = pos
+    return best
+
+
+def highlight(text, terms_lower, maxchars):
+    """Center the excerpt on the first matching term, then clip."""
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    pos = find_pos(text, terms_lower)
+    if pos < 0:
+        return clip(text, maxchars)
+    if maxchars <= 0 or len(text) <= maxchars:
+        return text
+    start = max(0, pos - maxchars // 3)
+    end = min(len(text), start + maxchars)
+    start = max(0, end - maxchars)
+    return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
+
+
+def cmd_search(con, args):
+    terms = [t for t in args.terms if t]
+    if not terms:
+        sys.exit("session-search: search needs at least one keyword")
+    terms_lower = [t.lower() for t in terms]
+    like = ["%" + t + "%" for t in terms]
+
+    where = []
+    where += ["lower(coalesce(s.title,'')) like ?"] * len(like)
+    m_where = " and ".join(["lower(m.data) like ?"] * len(like))
+    p_where = " and ".join(["lower(p.data) like ?"] * len(like))
+    where.append(
+        "exists (select 1 from session_message m where m.session_id=s.id and %s)" % m_where
+    )
+    where.append(
+        "exists (select 1 from session_part p where p.session_id=s.id and %s)" % p_where
+    )
+    params = like + like + like
+    sql = "select s.* from session_v2 s where (%s) order by s.time_updated desc limit ?" % (
+        " or ".join(where)
+    )
+    params.append(max(args.limit * 20, 100))
+    rows = con.execute(sql, params).fetchall()
+
+    results = []
+    for r in rows:
+        hit = first_hit(con, r["id"], terms_lower, args.max_chars)
+        if hit:
+            results.append({"session": dict(r), "hit": hit})
+            if len(results) >= args.limit:
+                break
+
+    if args.json:
+        print(json.dumps(results, ensure_ascii=False, indent=1))
+        return
+    if not results:
+        print("(no matches for: %s)" % " ".join(terms))
+        return
+    for item in results:
+        r = item["session"]
+        print_session_line(r)
+        hit = item["hit"]
+        kind, seq, label, snippet = hit
+        loc = "title" if seq is None else "seq=%s %s" % (seq, label)
+        print("    [%s] %s" % (loc, snippet))
+    print("(%d session(s))" % len(results))
+
+
+def cmd_show(con, args):
+    s = session_row(con, args.session_id)
+    if not s:
+        # allow unique prefix
+        cands = con.execute(
+            "select id from session_v2 where id like ? limit 5", (args.session_id + "%",)
+        ).fetchall()
+        if len(cands) == 1:
+            s = session_row(con, cands[0]["id"])
+        if not s:
+            sys.exit("session-search: session not found: %s" % args.session_id)
+    sid = s["id"]
+    types = None
+    if args.types:
+        types = {x.strip() for x in args.types.split(",") if x.strip()}
+
+    lo = args.seq_from if args.seq_from is not None else -1
+    hi = args.seq_to if args.seq_to is not None else 10**18
+    msgs = con.execute(
+        "select * from session_message where session_id=? and seq between ? and ? order by seq",
+        (sid, lo, hi),
+    ).fetchall()
+
+    out_msgs = []
+    for m in msgs:
+        md = parse_data(m["data"])
+        parts = con.execute(
+            "select ordinal,type,data from session_part where message_id=? order by ordinal",
+            (m["id"],),
+        ).fetchall()
+        rendered_parts = []
+        for p in parts:
+            if types is not None and p["type"] not in types:
+                continue
+            pd = parse_data(p["data"])
+            rendered_parts.append((p["ordinal"], p["type"], part_text(p["type"], pd)))
+        mtype = m["type"]
+        if types is not None:
+            show_msg_text = mtype in ("user", "system", "synthetic") and "text" in types
+            if not show_msg_text and not rendered_parts:
+                continue
+        else:
+            show_msg_text = mtype in ("user", "system", "synthetic")
+        body = message_text(md) if show_msg_text else ""
+        out_msgs.append(
+            {
+                "seq": m["seq"],
+                "type": mtype,
+                "time": ts(m["time_created"]),
+                "title": s["title"],
+                "id": sid,
+                "text": body,
+                "parts": [
+                    {"ordinal": o, "type": t, "text": x} for o, t, x in rendered_parts
+                ],
+            }
+        )
+
+    if args.json:
+        print(
+            json.dumps(
+                {"session": dict(s), "messages": out_msgs}, ensure_ascii=False, indent=1
+            )
+        )
+        return
+
+    print("# %s  %s" % (sid, clip(s["title"] or "(untitled)", 100)))
+    if not out_msgs:
+        print("(no messages in range / matching types)")
+        return
+    limit = 0 if args.full else args.max_chars
+    for m in out_msgs:
+        print("[%s] %s %s" % (m["seq"], m["type"], m["time"]))
+        if m["text"]:
+            print("  " + clip(m["text"], limit))
+        for p in m["parts"]:
+            print("  (%s) %s" % (p["type"], clip(p["text"], limit)))
+    print("(%d message(s))" % len(out_msgs))
+
+
+def cmd_tree(con, args):
+    s = session_row(con, args.session_id)
+    if not s:
+        cands = con.execute(
+            "select id from session_v2 where id like ? limit 5", (args.session_id + "%",)
+        ).fetchall()
+        if len(cands) == 1:
+            s = session_row(con, cands[0]["id"])
+        if not s:
+            sys.exit("session-search: session not found: %s" % args.session_id)
+    target = s["id"]
+
+    rows = con.execute(
+        "select id,parent_id,title,agent,time_created,time_updated,time_archived,"
+        "time_suspended,idle_outcome,time_busy,time_idle from session_v2"
+    ).fetchall()
+    by_id = {r["id"]: r for r in rows}
+    children = {}
+    for r in rows:
+        children.setdefault(r["parent_id"], []).append(r)
+
+    # climb to the top ancestor
+    root = s
+    while root["parent_id"] and root["parent_id"] in by_id:
+        root = by_id[root["parent_id"]]
+
+    lines = []
+
+    def walk(node, depth):
+        lines.append(
+            {
+                "id": node["id"],
+                "parent_id": node["parent_id"],
+                "title": node["title"],
+                "agent": node["agent"],
+                "time": ts(node["time_created"]),
+                "status": status(node),
+                "depth": depth,
+                "target": node["id"] == target,
+            }
+        )
+        for c in sorted(children.get(node["id"], []), key=lambda x: x["time_created"] or 0):
+            walk(c, depth + 1)
+
+    walk(root, 0)
+
+    if args.json:
+        print(json.dumps(lines, ensure_ascii=False, indent=1))
+        return
+    ancestors = []
+    cur = target
+    while cur in by_id and by_id[cur]["parent_id"]:
+        p = by_id[cur]["parent_id"]
+        ancestors.append(p)
+        cur = p
+    if ancestors:
+        print("# path: " + " -> ".join(reversed(ancestors + [target])))
+    for x in lines:
+        if x["depth"] == 0:
+            prefix = ""
+        else:
+            prefix = "  " * x["depth"] + "- "
+        print(
+            "%s%s  %s  %s  %s"
+            % (
+                prefix,
+                x["id"],
+                x["status"],
+                one_line(x["title"] or "(untitled)", 60),
+                x["time"],
+            )
+        )
+
+
+def main():
+    argv = sys.argv[1:]
+    as_json = False
+    if "--json" in argv:
+        argv = [a for a in argv if a != "--json"]
+        as_json = True
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
+
+    p = argparse.ArgumentParser(prog="session-search", add_help=True)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pl = sub.add_parser("list", help="recent sessions")
+    pl.add_argument("--limit", type=int, default=20)
+    pl.add_argument("--dir", default=None)
+    pl.set_defaults(func=cmd_list)
+
+    ps = sub.add_parser("search", help="find sessions by title/message keyword")
+    ps.add_argument("terms", nargs="+")
+    ps.add_argument("--limit", type=int, default=10)
+    ps.add_argument("--max-chars", type=int, default=160)
+    ps.set_defaults(func=cmd_search)
+
+    pw = sub.add_parser("show", help="show messages/parts by seq")
+    pw.add_argument("session_id")
+    pw.add_argument("--seq-from", type=int, default=None)
+    pw.add_argument("--seq-to", type=int, default=None)
+    pw.add_argument("--types", default=None, help="e.g. text,tool,reasoning")
+    pw.add_argument("--max-chars", type=int, default=300)
+    pw.add_argument("--full", action="store_true")
+    pw.set_defaults(func=cmd_show)
+
+    pt = sub.add_parser("tree", help="parent/child session tree")
+    pt.add_argument("session_id")
+    pt.set_defaults(func=cmd_tree)
+
+    args = p.parse_args(argv)
+    args.json = as_json
+    con = connect()
+    try:
+        args.func(con, args)
+    finally:
+        con.close()
+
+
+if __name__ == "__main__":
+    main()

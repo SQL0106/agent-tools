@@ -3,3 +3,8 @@ __pycache__/
 # 备份文件（*.bak-<日期>-<原因>）不进仓库
 *.bak
 *.bak-*
+
+# 会话/调试草稿（含本机痕迹，不入库）
+.agent/
+# install.sh 备份目录
+.bak-agent-tools-*/

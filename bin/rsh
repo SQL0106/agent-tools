@@ -53,7 +53,7 @@
 #     ~/.cache/rsh/<host>.android 记录过远程 id 含 u:r:ksu；只有 ssh 解析到
 #     回环地址（adb forward 手机的典型形态）或 RSH_ANDROID_PROBE=always 时才探测一次
 #     （id 含 u:r:ksu、/system/bin/app_process 存在、getprop ro.build.version.sdk 成功）。
-#     fedora / oneplus8 / 容器（含 realme-c）等非回环目标永不探测、永不注入。
+#     普通 Linux 主机 / 容器等非回环目标永不探测、永不注入。
 #   缓存：~/.cache/rsh/<host>.env（首行 boot_id + 变量字面值），
 #     TTL=RSH_ANDROID_ENV_TTL 秒（默认 600）；重启/OTA 后 boot_id 变化自动重算。
 #   开关：RSH_ANDROID_ENV=auto（默认）/ 1（强制注入）/ 0（关闭）。
@@ -500,7 +500,7 @@ fi'
 #   * 或 ~/.cache/rsh/<host>.android 记录过 ksu；
 #   * 否则只在「ssh 解析到回环地址」或 RSH_ANDROID_PROBE=always 时探测一次
 #     （id 含 u:r:ksu、/system/bin/app_process 存在、getprop ro.build.version.sdk 成功）。
-# 非 Android（fedora/oneplus8/容器）不落标记、不探测、不注入。
+# 非 Android（普通 Linux 主机/容器）不落标记、不探测、不注入。
 if [ "$in_container" -eq 0 ] && [ "$use_sess" -eq 0 ]; then
     case "$ae_mode" in
         0|off|no|false) android=0 ;;

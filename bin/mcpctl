@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""mcpctl — 动态开关 Claude Code 用户级 MCP。
+
+active  = ~/.claude.json 的 mcpServers（下次启动 claude 才生效）
+parked  = ~/.claude/mcp-parked.json（不启动进程、不进上下文）
+
+  mcpctl list            # 看 active / parked
+  mcpctl off NAME...     # 停用（挪到 parked）
+  mcpctl on  NAME...     # 启用（挪回 active）
+  mcpctl status NAME     # 看某个在哪
+"""
+import json, os, sys, tempfile
+
+CFG = os.path.expanduser("~/.claude.json")
+PARK = os.path.expanduser("~/.claude/mcp-parked.json")
+
+
+def load(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+
+def save(path, data):
+    d = os.path.dirname(path) or "."
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".mcpctl-")
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def load_all():
+    cfg = load(CFG, {})
+    cfg.setdefault("mcpServers", {})
+    park = load(PARK, {})
+    return cfg, park
+
+
+def cmd_list(cfg, park):
+    print(f"active ({len(cfg['mcpServers'])}):  " + " ".join(sorted(cfg["mcpServers"])))
+    print(f"parked ({len(park)}):  " + " ".join(sorted(park)))
+
+
+def cmd_off(cfg, park, names):
+    for n in names:
+        if n in cfg["mcpServers"]:
+            park[n] = cfg["mcpServers"].pop(n)
+            print(f"off  {n}")
+        else:
+            print(f"skip {n}（不在 active）")
+    save(CFG, cfg)
+    save(PARK, park)
+
+
+def cmd_on(cfg, park, names):
+    for n in names:
+        if n in park:
+            cfg["mcpServers"][n] = park.pop(n)
+            print(f"on   {n}")
+        else:
+            print(f"skip {n}（不在 parked）")
+    save(CFG, cfg)
+    save(PARK, park)
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cfg, park = load_all()
+    op, names = args[0], args[1:]
+    if op == "list":
+        cmd_list(cfg, park)
+    elif op == "off":
+        if not names:
+            return print("要停用哪些？") or 1
+        cmd_off(cfg, park, names)
+        print("\n改的是 ~/.claude.json，**下个 claude 会话才生效**")
+    elif op == "on":
+        if not names:
+            return print("要启用哪些？") or 1
+        cmd_on(cfg, park, names)
+        print("\n改的是 ~/.claude.json，**下个 claude 会话才生效**")
+    elif op == "status":
+        for n in names:
+            where = "active" if n in cfg["mcpServers"] else "parked" if n in park else "不存在"
+            print(f"{n}: {where}")
+    else:
+        print(__doc__)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

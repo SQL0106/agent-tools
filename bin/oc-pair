@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# oc-pair.sh — 一键配对：让 opencode 服务可被局域网 / 公网 IPv6 / Tailscale 访问，并打印可直接打开的配对链接
+#
+#   oc-pair            需要时自动 set hostname=:: (双栈 IPv4+IPv6) + 重启服务（会断当前会话，需确认）
+#   oc-pair -y         同上，不确认（脚本/自动化用）
+#   oc-pair --v4       只用 IPv4 绑定 0.0.0.0（不需要 IPv6 时用）
+#   oc-pair --local    不改配置，只看当前监听状态和已能打开的链接
+#   oc-pair --lock     把服务监听收回归环 127.0.0.1 并重启
+#
+# 说明：`opencode pair` 自己只会枚举 IPv4（绑 0.0.0.0 时尤其如此），也不含 198.18 过滤；
+# 因此本脚本只从它那里取「一次性 token」，再按本机真实网卡 + 实际监听协议族重建链接。
+set -uo pipefail
+
+EXPOSE="::"          # Linux 下 "::" = 双栈（同时接 IPv4 和 IPv6）
+LOOP="127.0.0.1"
+CONFIRM=1
+MODE="pair"
+
+for arg in "$@"; do
+  case "$arg" in
+    -y|--yes)  CONFIRM=0 ;;
+    --local)   MODE="local" ;;
+    --lock)    MODE="lock" ;;
+    --v4)      MODE="pair"; EXPOSE="0.0.0.0" ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    *) echo "未知参数: $arg（试试 --help）" >&2; exit 2 ;;
+  esac
+done
+
+command -v opencode >/dev/null 2>&1 || { echo "找不到 opencode 命令" >&2; exit 1; }
+
+# ---------- URL / 端口 ----------
+status_url() { opencode service status 2>&1 | grep -oE 'https?://[^[:space:]]+' | head -1; }
+
+split_url() {          # $1=URL → UHOST / UPORT
+  local u="$1"
+  u=${u#*://}; u=${u%%/*}
+  case "$u" in
+    \[*\]:*) UHOST=${u#\[}; UHOST=${UHOST%%\]*}; UPORT=${u##*:} ;;
+    \[*\])   UHOST=${u#\[}; UHOST=${UHOST%%\]*}; UPORT="" ;;
+    *:*)     UHOST=${u%:*}; UPORT=${u##*:} ;;
+    *)       UHOST="$u";     UPORT="" ;;
+  esac
+  [ -n "${UPORT:-}" ] || UPORT=49374
+}
+
+wait_up() {
+  for _ in $(seq 1 30); do
+    [ -n "$(status_url)" ] && return 0
+    sleep 0.5
+  done
+  echo "警告：服务 15s 内未就绪" >&2
+  return 1
+}
+
+confirm() {
+  [ "$CONFIRM" -eq 0 ] && return 0
+  if [ ! -t 0 ]; then
+    echo "非交互环境，拒绝重启服务；确认要重启请加 -y" >&2
+    return 1
+  fi
+  printf '   重启会中断正在跑的会话（历史保留在磁盘）。继续？[y/N] '
+  read -r a || return 1
+  case "$a" in y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac
+}
+
+# ---------- 监听状态 ----------
+port="${UPORT:-}"      # 稍后由 status 覆盖
+listen_addrs() {       # $1=port → 每行一个监听地址
+  ss -lntH "sport = :$1" 2>/dev/null | awk '{print $4}' | sort -u
+}
+has_v6() { listen_addrs "$1" | grep -qE '^\[|^\*:'; }
+has_v4() { listen_addrs "$1" | grep -qE '^(\*:|0\.0\.0\.0:|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:)'; }
+
+ensure_listen() {     # $1 = 期望 hostname
+  local want="$1" cur ch
+  cur=$(status_url)
+  if [ -z "$cur" ]; then
+    echo "→ 服务未运行：设置 hostname=$want 并启动"
+    opencode service set hostname "$want" >/dev/null 2>&1
+    opencode service start || return 1
+    wait_up
+    return
+  fi
+  split_url "$cur"; ch="${UHOST:-}"
+  if [ "$ch" = "$want" ]; then
+    if [ "$want" = "::" ] && { ! has_v4 "$UPORT" || ! has_v6 "$UPORT"; }; then
+      echo "→ 当前 hostname=:: 但监听不完整（v4=$(has_v4 "$UPORT" && echo 有 || echo 无), v6=$(has_v6 "$UPORT" && echo 有 || echo 无)），重启修复"
+    else
+      return 0
+    fi
+  else
+    echo "→ 当前监听 $ch，需要改为 $want（要重启服务）"
+  fi
+  confirm || { echo "已取消，未做任何改动"; return 1; }
+  opencode service set hostname "$want" >/dev/null 2>&1 || return 1
+  opencode service restart || return 1
+  wait_up
+}
+
+# ---------- 生成链接 ----------
+link_of() {            # $1=addr $2=port $3=token
+  case "$1" in
+    *:*) printf 'http://[%s]:%s/auth/connect/%s' "$1" "$2" "$3" ;;
+    *)   printf 'http://%s:%s/auth/connect/%s' "$1" "$2" "$3" ;;
+  esac
+}
+
+set_once() {           # $1=变量名 $2=值（每个分类只保留第一条）
+  local n="$1"
+  [ -n "${!n:-}" ] && return 0
+  printf -v "$n" '%s' "$2"
+}
+
+reachable() {          # $1=url 根路径探测（不消耗一次性 token）
+  local u="$1" code
+  u=${u%/auth/connect/*}/
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$u" 2>/dev/null)
+  [ "$code" = "200" ] || [ "$code" = "401" ] || [ "$code" = "403" ]
+}
+
+print_links() {
+  local out token port cur ch lan4 lan6 ts4 ts6 loc4 loc6 lh4 line
+  out=$(opencode pair 2>&1) || { printf '%s\n' "$out"; return 1; }
+  token=$(printf '%s\n' "$out" | grep -oE '/auth/connect/[A-Za-z0-9_-]+' | head -1 | sed 's#.*/##')
+  if [ -z "$token" ]; then
+    printf '%s\n' "$out"          # 输出格式变了就原样透出
+    return 0
+  fi
+  cur=$(status_url); split_url "$cur"; port="$UPORT"; ch="${UHOST:-}"
+
+  echo "  Open a link to connect. Links work once and expire in 5 minutes."
+  echo
+  echo -n "  监听："; listen_addrs "$port" | tr '\n' ' '; echo " (hostname=$ch)"
+  [ "$ch" = "0.0.0.0" ] && echo "  ⚠ 只监听 IPv4：公网 IPv6 链接不可用，跑 oc-pair -y 切到双栈 ::"
+  echo
+
+  # 回环地址不在 scope global 里，单独补
+  if has_v4 "$port"; then line=$(link_of 127.0.0.1 "$port" "$token"); reachable "$line" && set_once loc4 "$line"; fi
+  if has_v6 "$port"; then line=$(link_of "::1" "$port" "$token");      reachable "$line" && set_once loc6 "$line"; fi
+  # 主机名形式的回环（浏览器里 localhost 可能与 127.0.0.1 判为不同站点/storage）
+  if has_v4 "$port"; then line=$(link_of localhost "$port" "$token");  reachable "$line" && set_once lh4 "$line"; fi
+
+  # 接口优先级：物理网卡(0) > Tailscale(1) > 其它(2) > 蜂窝(3)
+  # 虚拟接口必须排除：mihomo 的 Meta、docker0、veth、vgate 等在本机能 curl 通，外部连不到 = 死链
+  # 蜂窝(ccmni/rmnet/wwan)排最后并单独归类：运营商 CGNAT 的 10.x 不是「局域网」
+  while read -r _rank iface addr; do
+    [ -z "${addr:-}" ] && continue
+    addr=${addr%%/*}
+    case "$addr" in *:*) fam=6 ;; *) fam=4 ;; esac
+    [ "$fam" = 4 ] && ! has_v4 "$port" && continue
+    [ "$fam" = 6 ] && ! has_v6 "$port" && continue
+    line=$(link_of "$addr" "$port" "$token")
+    reachable "$line" || continue
+    case "$iface" in
+      ccmni*|rmnet*|wwan*|pdp*|clat*) set_once "cel$fam" "$line"; continue ;;
+    esac
+    case "$addr" in
+      127.*|::1)            set_once "loc$fam" "$line" ;;
+      198.18.*|198.19.*)    : ;;                                     # mihomo TUN fake-ip，外部连不到
+      fdfe:dcba:9876::*)    : ;;                                     # mihomo Meta TUN v6
+      fd7a:115c:a1e0:*)     set_once "ts$fam" "$line" ;;             # Tailscale v6
+      100.6[4-9].*|100.[7-9][0-9].*|100.1[0-2][0-7].*) set_once "ts$fam" "$line" ;;
+      10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|f[cd]*) set_once "lan$fam" "$line" ;;
+      *)                    set_once "pub$fam" "$line" ;;            # 公网地址
+    esac
+  done < <(ip -o addr show scope global 2>/dev/null | awk '
+      $2 ~ /^(lo|Meta|docker.*|veth.*|br-[0-9a-f]+|virbr.*|vgate.*|tun.*|tap.*|dummy.*|drmr.*|ifb.*)$/ { next }
+      {
+        rank = 2
+        if ($2 ~ /^(wlan|wlp|eth|en|br0)/)            rank = 0
+        else if ($2 ~ /^(tailscale|wg)/)              rank = 1
+        else if ($2 ~ /^(ccmni|rmnet|wwan|pdp|clat)/) rank = 3
+        print rank, $2, $4
+      }' | sort -k1,1n -s)
+
+  [ -n "${lan4:-}" ] && echo "  🏠 局域网       $lan4"
+  [ -n "${lan6:-}" ] && echo "  🏠 局域网 v6    $lan6"
+  [ -n "${pub6:-}" ] && echo "  🌍 公网 IPv6    $pub6"
+  [ -n "${pub4:-}" ] && echo "  🌍 公网 IPv4    $pub4"
+  [ -n "${ts4:-}" ]  && echo "  🌐 Tailscale    $ts4"
+  [ -n "${ts6:-}" ]  && echo "  🌐 Tailscale v6 $ts6"
+  [ -n "${cel4:-}" ] && echo "  📶 蜂窝         $cel4"
+  [ -n "${cel6:-}" ] && echo "  📶 蜂窝 v6      $cel6"
+  [ -n "${loc4:-}" ] && echo "  💻 本机         $loc4"
+  [ -n "${lh4:-}" ]  && echo "  💻 localhost    $lh4"
+  echo
+  echo "  一次性链接，5 分钟内打开；过期重跑 oc-pair。"
+}
+
+# ---------- 主流程 ----------
+case "$MODE" in
+  local)
+    cur=$(status_url)
+    if [ -z "$cur" ]; then echo "服务未运行：opencode service start" >&2; exit 1; fi
+    split_url "$cur"
+    has_v4 "$UPORT" || echo "  监听：$(listen_addrs "$UPORT" | tr '\n' ' ') (hostname=${UHOST:-}) — ⚠ 没有 IPv4 监听"
+    has_v6 "$UPORT" || echo "  ⚠ 没有 IPv6 监听（hostname=0.0.0.0 时正常；要公网 v6 请 oc-pair -y 切 ::）" >&2
+    print_links
+    ;;
+  lock)
+    ensure_listen "$LOOP" || exit 1
+    echo "✓ 服务已收回归环监听（$LOOP）"
+    ;;
+  pair)
+    ensure_listen "$EXPOSE" || exit 1
+    print_links
+    ;;
+esac

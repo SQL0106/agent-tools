@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""och — 实时查询 opencode 会话历史（不落快照，永远是最新库）。
+
+用法：
+  och 关键词 [关键词2 ...]      模糊检索用户/助手正文，列出命中会话与片段
+  och -l [N]                    最近 N 个会话（默认 10）
+  och -s <session|id前缀>       打印某会话全文
+
+直接读 ~/.local/share/opencode/opencode.db（只读模式，不阻塞 opencode 写入）。
+"""
+import os
+import sqlite3
+import sys
+import datetime as dt
+import re
+
+DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
+
+
+def con():
+    c = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=5)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def clean(s):
+    return re.sub(r"\s+", " ", (s or "").replace("\r\n", "\n")).strip()
+
+
+def meta(c):
+    m = {}
+    for tbl in ("session", "session_v2"):
+        try:
+            for r in c.execute(f"select id,title,directory,time_created from {tbl}"):
+                m.setdefault(r["id"], (clean(r["title"]), r["directory"] or "", r["time_created"] or 0))
+        except sqlite3.Error:
+            pass
+    return m
+
+
+def texts(c, sid=None):
+    """yield (session_id, role, text, ts)"""
+    q = ("select p.session_id sid, m.data msg, p.data part, p.time_created ts "
+         "from part p join message m on m.id=p.message_id")
+    if sid:
+        q += f" where p.session_id='{sid}'"
+    for r in c.execute(q + " order by p.time_created"):
+        try:
+            import json
+            p, mm = json.loads(r["part"]), json.loads(r["msg"])
+        except Exception:
+            continue
+        if p.get("type") == "text" and mm.get("role") in ("user", "assistant"):
+            yield r["sid"], mm["role"], p.get("text", ""), r["ts"] or 0
+
+    q2 = ("select session_id sid, type role, data, time_created ts from session_message "
+          "where type in ('user','assistant')")
+    if sid:
+        q2 += f" and session_id='{sid}'"
+    for r in c.execute(q2 + " order by seq"):
+        try:
+            import json
+            d = json.loads(r["data"])
+        except Exception:
+            continue
+        if isinstance(d.get("text"), str):
+            yield r["sid"], r["role"], d["text"], r["ts"] or 0
+        for b in d.get("content") or []:
+            if isinstance(b, dict) and b.get("type") == "text":
+                yield r["sid"], r["role"], b.get("text", ""), r["ts"] or 0
+
+
+def search(words):
+    c = con()
+    m = meta(c)
+    hits = {}
+    for sid, role, text, ts in texts(c):
+        low = text.lower()
+        if all(w.lower() in low for w in words):
+            hits.setdefault(sid, []).append((ts, role, text))
+    if not hits:
+        print("（无命中）")
+        return
+    rows = sorted(hits.items(), key=lambda kv: -kv[1][0][0])
+    print(f"{len(rows)} 个会话命中：\n")
+    for sid, items in rows:
+        title, d, ts = m.get(sid, ("", "", items[0][0]))
+        print(f"■ {dt.datetime.fromtimestamp(ts/1000):%Y-%m-%d}  {title or '(无标题)'}  [{d}]  {sid}")
+        for _, role, text in items[:2]:
+            i = text.lower().find(words[0].lower())
+            s = max(0, i - 60)
+            print(f"   {'你' if role=='user' else '助手'}: …{clean(text[s:i+180])}…")
+        print()
+
+
+def recent(n):
+    c = con()
+    m = meta(c)
+    rows = sorted(m.items(), key=lambda kv: -(kv[1][2] or 0))[:n]
+    for sid, (title, d, ts) in rows:
+        print(f"{dt.datetime.fromtimestamp(ts/1000):%Y-%m-%d}  {title or '(无标题)'}  [{d}]  {sid}")
+
+
+def show(prefix):
+    c = con()
+    m = meta(c)
+    sid = next((k for k in m if k.startswith(prefix) or k[4:].startswith(prefix)), None)
+    if not sid:
+        print("没找到该会话")
+        return
+    title, d, ts = m[sid]
+    print(f"# {title}\n{d}  {dt.datetime.fromtimestamp(ts/1000):%Y-%m-%d}  {sid}\n")
+    for _, role, text, _ in sorted(texts(c, sid), key=lambda x: x[3]):
+        print(f"## {'用户' if role=='user' else '助手'}\n{text.strip()}\n")
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help", "help"):
+        print(__doc__)
+    elif a[0] in ("-l", "--list"):
+        recent(int(a[1]) if len(a) > 1 else 10)
+    elif a[0] in ("-s", "--show"):
+        show(a[1])
+    else:
+        search(a)
