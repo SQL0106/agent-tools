@@ -10,7 +10,7 @@
 8. **脚本落盘**：写过的非临时脚本必须保存到项目 `tools/` 或 `~/.local/bin`，不得只在会话里生成后丢弃；一次性探针放 `/tmp` 且脚本头注明「临时」。用户明确要求记住此规矩。
 9. **开工闸门（缺一不动作）**：①用户最终要什么（一句话验收标准）；②有没有现成工具/做法，**并先读它的文档/README 确认用法，不许凭猜**（给出名字+文档里的用法）；③代价（钱/账号/时间/对外请求）；④失败判据（现象+次数+时限）。**失败预算**：同一路径连败 2 次停手报告，不自动换方案；同一外部接口未经批准不超过 3 次请求；登录/付费/对外发布/改系统配置先报代价再等确认。**进展 = 不确定性下降或离验收更近**，命令跑通/返回 200/生成文件都不算；自检「这次产出会改变下一步吗」。每次暂停或压缩前用四问回放，答不上来记入 STATE「流程问题」。
 
-**听到这些关键词，先读对应文件再动**（共享文档都在 `~/.config/opencode/agents-docs/`；`~/` 开头的是本机层）：`rsh`/`wsh`/`sess`/连远端 → `ssh-tools.md`；`gh`/PR/issue/release → `gh.md`；`och`/压缩/`supermemory`/记忆 → `context-memory.md`；`DSH`/`state-keeper`/`teammate`/闸门 → `dsh.md`；`realme`/`RMX5062`/`Droidspaces`/`KernelSU`/容器 → **本机** `~/agents-docs/realme.md`（仅 realme 有；其它机器无此文件则跳过）；`opencode`/插件/MCP 注册/排障 → `opencode.md`；`deepseek`/搜索/抓网页 → `web.md`；子代理/并行/文档同步 → `subagents.md`；脱敏/密钥/`sudo` → `security.md`。
+**听到这些关键词，先读对应文件再动**（共享文档都在 `~/.config/opencode/agents-docs/`；`~/` 开头的是本机层）：`rsh`/`wsh`/`sess`/连远端 → `ssh-tools.md`；`gh`/PR/issue/release → `gh.md`；`och`/压缩/`supermemory`/记忆 → `context-memory.md`；`DSH`/`state-keeper`/`teammate`/闸门 → `dsh.md`；`realme`/`RMX5062`/`Droidspaces`/`KernelSU`/容器 → **本机** `~/agents-docs/realme.md`（仅 realme 有；其它机器无此文件则跳过）；`opencode`/插件/MCP 注册/排障 → `opencode.md`；`deepseek`/搜索/抓网页 → `web.md`；子代理/并行/文档同步 → `subagents.md`；脱敏/密钥/`sudo` → `security.md`；`LSPosed`/`Xposed`/`hook`安卓应用/`APK 打包`/模块开发 → `android-module.md`。
 
 | 要做的事 | 读哪个文件 |
 |---|---|
@@ -20,3 +20,4 @@
 | SSH `rsh`/`wsh`/`sess` 全部参数与坑；密钥、sudo、内容脱敏 | `~/.config/opencode/agents-docs/ssh-tools.md`（密钥与脱敏见同目录 `security.md`） |
 | opencode 本体维护、配置、插件、排障；DSH 编排 | `~/.config/opencode/agents-docs/opencode.md`（DSH 见同目录 `dsh.md`；容器细节见本机 `~/agents-docs/`） |
 | 网页搜索抓取、计费与兜底 | `~/.config/opencode/agents-docs/web.md` |
+| Android/LSPosed 模块开发、作用域声明、APK 出包与安装、逆向调用面 | `~/.config/opencode/agents-docs/android-module.md` |

@@ -29,9 +29,9 @@ BAK=$DEST/.bak-agent-tools-$STAMP
 RULES_SRC=$SRC/rules/shared
 RULES_DEST=$HOME/.config/opencode
 RULES_BAK=$RULES_DEST/.bak-rules-$STAMP
-# 共享规则清单（10 个）：新增共享文件必须同时进 rules/shared/ 与本清单。
+# 共享规则清单（11 个）：新增共享文件必须同时进 rules/shared/ 与本清单。
 # 本机层 ~/AGENTS.md 与 ~/agents-docs/ 永不在此列。
-RULES_LIST="AGENTS.md agents-docs/context-memory.md agents-docs/dsh.md agents-docs/general.md agents-docs/gh.md agents-docs/opencode.md agents-docs/security.md agents-docs/ssh-tools.md agents-docs/subagents.md agents-docs/web.md"
+RULES_LIST="AGENTS.md agents-docs/android-module.md agents-docs/context-memory.md agents-docs/dsh.md agents-docs/general.md agents-docs/gh.md agents-docs/opencode.md agents-docs/security.md agents-docs/ssh-tools.md agents-docs/subagents.md agents-docs/web.md"
 
 DRY=0
 CHECK=0
