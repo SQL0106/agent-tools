@@ -1,0 +1,308 @@
+#!/bin/bash
+# module-new — 从两处现成资产生成 libxposed API 102 模块骨架（含热重载）。
+#
+# 为什么是两处：
+#   模块代码不能用 melody 模板：melody 是 API 102 但 autoHotReload=false，
+#   而且 manifest 造型是「带设置页的应用」。热重载契约（onHotReloading /
+#   onHotReloaded / 状态 Bundle / 唯一初始化路径）在 aiunit v0.5.4 里跑通过。
+#   构建机器则沿用 melody：aapt 冒烟、platform zip、固定 keystore cache。
+#
+# 用法:
+#   module-new <目标目录> [--package <pkg>] [--name <显示名>] [--force]
+#   module-new --help
+set -u
+
+CODE_SRC=${MODULE_NEW_CODE:-$HOME/eva-note/lsp-module}
+BUILD_SRC=${MODULE_NEW_BUILD:-$HOME/projects/melody-unlock-xposed}
+OWNER=${MODULE_NEW_OWNER:-sql0106}
+
+usage() {
+    cat <<'EOF'
+module-new — 生成 libxposed API 102 模块骨架（含 autoHotReload 热重载）
+
+用法:
+  module-new <目标目录> [选项]
+  module-new --help
+
+选项:
+  --package <pkg>   模块包名（默认 io.github.sql0106.<目录名去非字母数字>）
+  --name <显示名>   android:label（默认 = 目录名）
+  --force           目标目录已存在时先删掉再生成
+  -h, --help        打印本帮助
+
+模板来源（两处，各管一半）:
+
+  A. 模块代码 + 元数据 —— ~/eva-note/lsp-module（aiunit v0.5.4, commit ca97154）
+     src/  module/  AndroidManifest.xml  res/  libs/  .gitignore  README.md
+     · module.prop: minApiVersion=102 / targetApiVersion=102 / autoHotReload=true
+     · HookEntry: onHotReloading() 停 watcher/observer、把 generation 与 in-progress
+       经 Bundle 传出、返回 true；onHotReloaded() 重解析 classloader、重建 watcher、
+       立即接现存 job.json；onPackageLoaded 与 onHotReloaded 共用 initAsync 唯一初始化路径
+     · 单入口 java_init.list（热重载只支持恰好一个 Java 入口类）
+     · tools/verify-api.sh：产物闸门（取骨架工作区最新版，含 autoHotReload 检查）
+
+  B. 构建 / CI 机器 —— ~/projects/melody-unlock-xposed（dynaudio + build.sh 的 keystore 段）
+     build.sh  .github/workflows/build.yml
+     · Android platform zip 缓存与 aapt 冒烟、d8、zipalign、apksigner 验签
+     · 固定 keystore cache（换签名 = 卸载重装 = 用户要重新启用）
+     · 产物闸门步骤：AI102 校验失败即 job 失败
+     这套机器已在 aiunit v0.5.4 按单模块布局落地（commit 22b5836，build.sh 头部写着
+     「底本：melody-unlock-xposed/dynaudio/build.sh」），所以直接复制落地版；
+     把 dynaudio 的子目录布局再手工改回根目录正是本工具要消灭的「手搓」。
+
+机械替换清单（只改这些字符串，其余原样复制）:
+  1. io.github.sql0106.aiunitasr  -> <包名>
+  2. io/github/sql0106/aiunitasr  -> <包名路径>（src/ 目录同步改名）
+  3. aiunit-asr                   -> <目标目录名>（APK 名、workflow artifact、keystore dname）
+  4. aiunitasr                    -> <包名最后一段>（keystore、key alias、任务目录、线程名、cache key）
+  5. AIUNITASR                    -> <包名最后一段大写>（日志 TAG）
+  6. AIUnit ASR                   -> <--name>
+
+不替换：com.coloros.soundrecorder、com.oplus.aiunit.*（宿主）、TARGET_CLASSES、
+        业务代码。这些在输出里点名，必须人工改写。
+
+环境变量: MODULE_NEW_CODE / MODULE_NEW_BUILD / MODULE_NEW_OWNER
+EOF
+}
+
+TARGET=""
+PKG=""
+NAME=""
+FORCE=0
+while [ $# -gt 0 ]; do
+    case $1 in
+        -h|--help) usage; exit 0 ;;
+        --package) [ $# -ge 2 ] || { echo "module-new: --package 需要一个值" >&2; exit 2; }; PKG=$2; shift 2 ;;
+        --package=*) PKG=${1#*=}; shift ;;
+        --name) [ $# -ge 2 ] || { echo "module-new: --name 需要一个值" >&2; exit 2; }; NAME=$2; shift 2 ;;
+        --name=*) NAME=${1#*=}; shift ;;
+        --force) FORCE=1; shift ;;
+        --) shift; [ $# -gt 0 ] && { TARGET=$1; shift; } ;;
+        -*) echo "module-new: 未知选项 $1" >&2; usage >&2; exit 2 ;;
+        *) if [ -z "$TARGET" ]; then TARGET=$1; shift; else echo "module-new: 多余参数 $1" >&2; exit 2; fi ;;
+    esac
+done
+
+if [ -z "$TARGET" ]; then
+    usage
+    exit 0
+fi
+
+while [ "${TARGET%/}" != "$TARGET" ] && [ "$TARGET" != "/" ]; do TARGET=${TARGET%/}; done
+DIRNAME=$(basename -- "$TARGET")
+[ -n "$DIRNAME" ] && [ "$DIRNAME" != "/" ] || { echo "module-new: 目标目录名无效: $TARGET" >&2; exit 2; }
+printf '%s' "$DIRNAME" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]*$' \
+    || { echo "module-new: 目录名 '$DIRNAME' 不能直接用作 APK/artifact 名，请改成字母数字._- 组合" >&2; exit 2; }
+
+SLUG=$(printf '%s' "$DIRNAME" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]//g')
+[ -n "$SLUG" ] || { echo "module-new: 目录名 '$DIRNAME' 里没有可用作包名的字母数字，请用 --package 指定" >&2; exit 2; }
+
+[ -n "$PKG" ] || PKG="io.github.${OWNER}.${SLUG}"
+NAME=${NAME:-$DIRNAME}
+
+printf '%s' "$PKG" | grep -qE '^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$' \
+    || { echo "module-new: 包名不合法: $PKG（需 a.b.c 形式）" >&2; exit 2; }
+
+LASTSEG=$(printf '%s' "$PKG" | awk -F. '{print $NF}')
+UPPER=$(printf '%s' "$LASTSEG" | tr '[:lower:]' '[:upper:]')
+PKG_PATH=$(printf '%s' "$PKG" | tr '.' '/')
+
+command -v python3 >/dev/null 2>&1 || { echo "module-new: 需要 python3 做字面替换" >&2; exit 2; }
+command -v git >/dev/null 2>&1 || { echo "module-new: 需要 git 取出骨架 HEAD 快照" >&2; exit 2; }
+[ -d "$CODE_SRC/.git" ] || { echo "module-new: 骨架仓库不可用: $CODE_SRC（用 MODULE_NEW_CODE 指定）" >&2; exit 2; }
+
+TABS=$(cd "$CODE_SRC" && pwd -P)
+TBASE=$(cd "$(dirname -- "$TARGET")" 2>/dev/null && pwd -P || true)
+if [ -n "$TBASE" ]; then TABS_TARGET="$TBASE/$(basename -- "$TARGET")"; else TABS_TARGET=$TARGET; fi
+case $TABS_TARGET in
+    /|"$HOME") echo "module-new: 拒绝以 $TABS_TARGET 为目标" >&2; exit 2 ;;
+    "$TABS"|"$TABS"/*) echo "module-new: 目标不能放在骨架仓库内部" >&2; exit 2 ;;
+esac
+
+if [ -e "$TARGET" ]; then
+    if [ "$FORCE" != 1 ]; then
+        echo "module-new: 目标已存在: $TARGET（要覆盖请加 --force）" >&2
+        exit 2
+    fi
+    case $TABS_TARGET in
+        /|"$HOME"|"$TABS") echo "module-new: --force 也拒绝删除 $TABS_TARGET" >&2; exit 2 ;;
+    esac
+    echo "module-new: --force，删除已存在的 $TARGET"
+    rm -rf -- "$TARGET"
+fi
+
+TMPD=$(mktemp -d "${TMPDIR:-/tmp}/module-new.XXXXXX") || { echo "module-new: mktemp 失败" >&2; exit 2; }
+trap 'rm -rf "$TMPD"' EXIT INT TERM
+EXPECTED="$TMPD/expected"
+
+# 1. 取骨架 HEAD 快照（不读脏工作区；并发会话改 src 不影响本次生成）
+CODE_PATHS="src module AndroidManifest.xml res libs .gitignore README.md build.sh tools .github/workflows/build.yml"
+mkdir -p "$TARGET" "$EXPECTED"
+for root in "$TARGET" "$EXPECTED"; do
+    git -C "$CODE_SRC" archive HEAD $CODE_PATHS 2>/dev/null | tar -C "$root" -xf - \
+        || { echo "module-new: git archive 失败（骨架缺文件？）" >&2; exit 3; }
+    # 闸门脚本取工作区最新版（HEAD 可能落后于刚加上的 autoHotReload 检查）
+    if [ -f "$CODE_SRC/tools/verify-api.sh" ]; then
+        mkdir -p "$root/tools"
+        cp -p "$CODE_SRC/tools/verify-api.sh" "$root/tools/verify-api.sh"
+    fi
+done
+
+# 断言：拿到的是「热重载骨架」而不是半套
+MISS=""
+[ -f "$TARGET/module/META-INF/xposed/module.prop" ] || MISS="$MISS module.prop"
+grep -q '^autoHotReload=true' "$TARGET/module/META-INF/xposed/module.prop" 2>/dev/null \
+    || MISS="$MISS autoHotReload=true"
+grep -q 'onHotReloading' "$TARGET/src/io/github/sql0106/aiunitasr/HookEntry.java" 2>/dev/null \
+    || MISS="$MISS onHotReloading"
+grep -q 'onHotReloaded' "$TARGET/src/io/github/sql0106/aiunitasr/HookEntry.java" 2>/dev/null \
+    || MISS="$MISS onHotReloaded"
+grep -q 'initAsync' "$TARGET/src/io/github/sql0106/aiunitasr/HookEntry.java" 2>/dev/null \
+    || MISS="$MISS initAsync"
+# 断言：build.sh 仍是 melody dynaudio 那台机器（自带来源注释）
+grep -q 'melody-unlock-xposed/dynaudio/build.sh' "$TARGET/build.sh" 2>/dev/null \
+    || MISS="$MISS build.sh底本注释"
+grep -q '缓存签名密钥' "$TARGET/.github/workflows/build.yml" 2>/dev/null \
+    || MISS="$MISS keystore-cache"
+if [ -n "$MISS" ]; then
+    echo "module-new: 骨架不完整，缺:$MISS" >&2
+    echo "（骨架仓库 $CODE_SRC 的 HEAD 不含热重载版本？先切到 v0.5.4 之后）" >&2
+    exit 3
+fi
+
+# 2. 源码目录改名（两份都改，内容暂不动）
+relayout() {
+    local root=$1 old="src/io/github/sql0106/aiunitasr" new="src/$PKG_PATH"
+    [ -d "$root/$old" ] || return 0
+    [ "$old" = "$new" ] && return 0
+    mkdir -p "$root/$new"
+    cp -a "$root/$old/." "$root/$new/"
+    rm -rf "$root/$old"
+    ( cd "$root" && find src -depth -type d -empty -delete 2>/dev/null ) || true
+}
+relayout "$TARGET"
+relayout "$EXPECTED"
+
+echo "module-new: 骨架 $TABS (HEAD) -> $TABS_TARGET"
+echo "  代码来源  $CODE_SRC（src/ module/ AndroidManifest.xml res/ libs/，v0.5.4 热重载）"
+echo "  CI 来源   $BUILD_SRC（build.sh + workflow + 固定 keystore cache，已经 aiunit 落地）"
+printf '  包名        %s -> %s\n' 'io.github.sql0106.aiunitasr' "$PKG"
+printf '  显示名      %s -> %s\n' 'AIUnit ASR' "$NAME"
+printf '  产物/目录名 %s -> %s\n' 'aiunit-asr' "$DIRNAME"
+printf '  标识符      %s -> %s\n' 'aiunitasr' "$LASTSEG"
+printf '  日志 TAG    %s -> %s\n' 'AIUNITASR' "$UPPER"
+printf '  源码路径    src/io/github/sql0106/aiunitasr -> src/%s\n' "$PKG_PATH"
+
+# 3. 字面替换
+python3 - "$TARGET" "$PKG" "$PKG_PATH" "$DIRNAME" "$LASTSEG" "$UPPER" "$NAME" <<'PY'
+import os
+import sys
+
+root, pkg, pkg_path, dirname, token, upper, name = sys.argv[1:8]
+pairs = [
+    ("io.github.sql0106.aiunitasr", pkg),
+    ("io/github/sql0106/aiunitasr", pkg_path),
+    ("aiunit-asr", dirname),
+    ("aiunitasr", token),
+    ("AIUNITASR", upper),
+    ("AIUnit ASR", name),
+]
+pairs = [(a, b) for a, b in pairs if a != b]
+
+SKIP_DIRS = {".git", "__pycache__", "build"}
+SKIP_EXT = {".apk", ".jar", ".idsig", ".keystore", ".png", ".jpg", ".jpeg",
+            ".webp", ".gif", ".so", ".dex", ".zip", ".gz", ".class"}
+
+stats = []
+total_lines = total_hits = 0
+for dirpath, dirnames, filenames in os.walk(root):
+    dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+    for fn in sorted(filenames):
+        path = os.path.join(dirpath, fn)
+        if os.path.splitext(fn)[1].lower() in SKIP_EXT:
+            continue
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            if b"\x00" in raw[:8192]:
+                continue
+            text = raw.decode("utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        new = text
+        for a, b in pairs:
+            new = new.replace(a, b)
+        if new == text:
+            continue
+        old_lines = text.splitlines(True)
+        new_lines = new.splitlines(True)
+        changed = sum(1 for x, y in zip(old_lines, new_lines) if x != y)
+        hits = sum(text.count(a) for a, _ in pairs)
+        with open(path, "w", encoding="utf-8", newline="") as fh:
+            fh.write(new)
+        stats.append((os.path.relpath(path, root), changed, hits))
+        total_lines += changed
+        total_hits += hits
+
+stats.sort(key=lambda s: (-s[1], s[0]))
+if stats:
+    print("== 机械替换结果")
+    print("  文件 %d 个，行 %d 行，出现 %d 处" % (len(stats), total_lines, total_hits))
+    for rel, changed, hits in stats:
+        print("  %-52s %3d 行 / %3d 处" % (rel, changed, hits))
+else:
+    print("== 机械替换结果：没有文件命中替换清单")
+PY
+
+# 4. 与「只改名、不改内容」的预期树做 diff
+DIFF="$TMPD/diff.txt"
+diff -ru --exclude=.git "$EXPECTED" "$TARGET" > "$DIFF" || true
+echo
+echo "== 与骨架的 diff 摘要（diff -ru 预期树 vs 产物；预期树只做了目录改名）"
+if [ -s "$DIFF" ]; then
+    awk -v pfx="$EXPECTED/" '
+        /^--- /{ if (f != "") printf "%s\t%d\t%d\n", f, add, del; f = $2; if (index(f, pfx) == 1) f = substr(f, length(pfx) + 1); add = 0; del = 0; next }
+        /^\+\+\+ /{ next }
+        /^\+/{ add++; next }
+        /^-/{ del++; next }
+        /^Only in /{ print "ONLY\t" $0; next }
+        END{ if (f != "") printf "%s\t%d\t%d\n", f, add, del }
+    ' "$DIFF" | awk -F'\t' '
+        $1 == "ONLY" { only = only "\n  " $2; next }
+        { files++; printf "  %-52s +%-3d -%-3d\n", $1, $2, $3; a += $2; d += $3 }
+        END{
+            printf "  合计: %d 个文件改动, +%d -%d 行\n", files, a, d
+            if (only != "") printf "  仅一边存在:%s\n", only
+        }
+    '
+else
+    echo "  （无内容差异）"
+fi
+
+# 5. 断言：出货路径无旧标识残留
+LEFTOVER="$TMPD/leftover.txt"
+: > "$LEFTOVER"
+for bad in 'io.github.sql0106.aiunitasr' 'io/github/sql0106/aiunitasr' 'AIUNITASR'; do
+    grep -rIlF --exclude-dir=.git --exclude-dir=__pycache__ -- "$bad" "$TARGET" >> "$LEFTOVER" 2>/dev/null || true
+done
+grep -rIlF --exclude-dir=.git --exclude-dir=__pycache__ -- 'aiunitasr' "$TARGET" >> "$LEFTOVER" 2>/dev/null || true
+
+echo
+echo "== 骨架专有内容（名字替换不覆盖，必须人工改写）"
+echo "  module/META-INF/xposed/scope.list   作用域仍是 com.coloros.soundrecorder — 改成你的宿主"
+echo "  src/.../HookEntry.java              TARGET_PKG / TARGET_CLASSES / runJobFile 是录音机 ASR 业务"
+echo "  res/values/strings.xml              xposed_description 仍是 ASR 描述"
+echo "  AndroidManifest.xml                 versionCode=9 / versionName=0.5.4 是骨架版本，建议重置"
+echo "  README.md                           仍是 AIUnit ASR 的说明"
+echo "  tools/verify-api.sh                 闸门本身通用；workflow 已调用，不要删"
+echo "  签名                                keystore 首次构建时生成，务必让 CI 缓存固定"
+
+if [ -s "$LEFTOVER" ]; then
+    echo
+    echo "== FAIL 机械替换后仍残留旧标识:"
+    sort -u "$LEFTOVER" | sed "s|^$TARGET/|  |"
+    exit 3
+fi
+echo
+echo "== 断言: 出货路径无旧标识残留 OK"
+echo "== 下一步: 改 scope.list / TARGET_PKG+类名 / strings 描述 / 版本号，push 走 CI（闸门会自动跑）"

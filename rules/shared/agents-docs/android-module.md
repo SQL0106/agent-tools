@@ -3,14 +3,21 @@
 > 2026-12-05 定稿。来源：realme 上写 aiunit-asr 模块（给录音机进程注入本地 ASR），因格式、作用域、编译方式、启用方式连返三次工。
 > 触发词：LSPosed / Xposed / hook 安卓应用 / APK 打包 / 模块开发。
 
-## 0. 真源（开工前必读，不许凭骨架猜）
+## 0. 真源（开工必读）
+
+开工要求（可检查的动作，不是口号）：
+
+- 动 LSPosed/libxposed 相关代码前，先读下表至少一处，并在 handoff/brief 里写三行：**读了哪个源 / 原文要点 / 对应本任务哪一条**。
+- 不确定就查真源；**不许凭印象写 API 名、入口文件名、生命周期顺序**。
+- 产物仍须过 `tools/verify-api.sh`；那是兜底闸门，不替代阅读。
 
 | 源 | URL | 用途 |
 |---|---|---|
-| API 仓库 README | https://github.com/libxposed/api | 依赖坐标 `compileOnly("io.github.libxposed:api:102.0.0")`、R8 规则、文档入口 |
-| 官方开发指南 | https://github.com/LSPosed/LSPosed/wiki/Develop-Xposed-Modules-Using-Modern-Xposed-API | 格式/生命周期/配置键，**唯一权威说明** |
+| ⭐ 官方开发指南 | https://github.com/LSPosed/LSPosed/wiki/Develop-Xposed-Modules-Using-Modern-Xposed-API | 模块格式、入口文件名、生命周期顺序、配置键——**唯一权威说明**，先读这个 |
+| ⭐ API 仓库 | https://github.com/libxposed/api | `io.github.libxposed.api` 源码与 README：依赖坐标 `compileOnly("io.github.libxposed:api:102.0.0")`、R8 规则、Javadoc 入口 |
+| ⭐ 官方示例模块 | https://github.com/libxposed/example | 可直接对照的完整工程（Gradle + META-INF + 入口类） |
+| ⭐ 本机可抄模板 | `/home/SQL916/projects/melody-unlock-xposed/` | 已在本机 CI 出过包：`build.sh`、`.github/workflows/`、`module/META-INF/xposed/`；用 `module-new` 整份复制改参数 |
 | Javadoc | https://libxposed.github.io/api/ | 类型与回调签名 |
-| 官方示例模块 | https://github.com/libxposed/example | 可直接对照的完整工程 |
 | 官方 helper 库 | https://github.com/libxposed/helper | 免手写反射/工具集的友好开发包 |
 | 官方 service 库 | https://github.com/libxposed/service | 动态申请作用域、RemotePreferences/Remote Files、查框架版本 |
 | 作用域说明 | https://github.com/LSPosed/LSPosed/wiki/Module-Scope | 静态/动态作用域 |
@@ -42,8 +49,9 @@
     staticScope=true
     ```
     > `exceptionMode`、`autoHotReload` 这两个键**不在公开文档里**，只在 API 源码（`api/src/main/java/io/github/libxposed/api/package-info.java`、`XposedModuleInterface.java`）能搜到；语义未核实前不要照抄。
-- 参考实现（可直接抄骨架）：`~/projects/melody-unlock-xposed/` —— `build.sh`、`ci.sh`、`.github/workflows/build.yml`、`module/META-INF/`。
+- 参考实现（可直接抄骨架）：`~/projects/melody-unlock-xposed/` —— `build.sh`、`ci.sh`、`.github/workflows/build.yml`、`module/META-INF/`；用 `module-new <目录>` 整份复制并机械替换包名/名字。
 - API stub：`~/projects/*/libs/libxposed-api-102.jar`。
+- 产物闸门：`tools/verify-api.sh <apk>` 逐条查旧 API 引用、`assets/xposed_init`、`META-INF/xposed/` 三件套与 `apiVersion=102`；已接进 `build.yml`（上传 artifact 之前），失败即 job 失败。现成脚本：`~/eva-note/lsp-module/tools/verify-api.sh`。
 
 ## 2. 启用：寄生管理器 + 用户本人操作
 
@@ -51,7 +59,7 @@
 - **不要安装 LSPosed 管理器 APK**。自 1.6.x 起 LSPosed 就没有「实体管理器」：manager 是**寄生**的，由 daemon 通过 Shell（`app_process`，伪装系统应用）拉起，`manager.apk` 留在模块目录里是被寄生加载用的，`pm install` 成普通应用属于早已弃用的做法，且会干扰寄生入口。
 - 用户侧入口（按设备现况选）：拨号盘 `*#*#5776733#*#*`、常驻通知、桌面快捷方式、KernelSU/Magisk 模块动作（`action.sh` 广播 `android_secret_code://5776733`）。
 - `lspctl`（`/data/adb/modules/zygisk_lsposed/lspctl`）依赖 Android runtime 与开发者模式，realme/Android 17 实测不可用；它自述也「不是稳定控制协议，别拿来做无人值守集成」。不要把它当常规入口，更不要拿它代用户启用。
-- agent **禁止**改 `/data/adb/lspd/config/modules_config.db`，禁止任何「自动启用」手段；禁止擅自 `pm install`/`pm uninstall` 任何应用（包括管理器、依赖、调试工具）。
+- agent **禁止**改 `/data/adb/lspd/config/modules_config.db`，禁止任何「自动启用」手段。管理器（`manager.apk`）**永不装成普通应用**；**自建模块 APK 用 `pm install -r` 覆盖，不卸载**（卸载会丢 `modules_state`/`scope`，用户得重新启用）；不要装/卸用户的其它应用。
 - 交付时只写「用户自己怎么打开管理器」，不替用户点、不替用户装。
 - 真机验证：需要用户点一下时**只提示一次**（如「启用一下模块」）；禁止自动轮询等启用，禁止用 `am start`/`force-stop` 替用户拉起或强停 App，也不替用户点 UI。用户会配合，不要把「他没马上点」当成阻塞去绕。
 

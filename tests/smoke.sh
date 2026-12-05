@@ -22,7 +22,7 @@ for f in "$SRC"/bin/*; do
 done
 
 # 入口 --help（不安全支持 --help 的用等价安全用法）
-for t in rsh rshc wsh sess ssh-unlock sudo-run session-search och mcpctl oc-update oc-pair; do
+for t in rsh rshc wsh sess ssh-unlock sudo-run session-search och mcpctl oc-update oc-pair module-new; do
     out=$("$BIN/$t" --help 2>&1); rc=$?
     first=$(printf '%s' "$out" | sed -n '1p')
     [ "$rc" -eq 0 ] && [ -n "$first" ] && ok "$t --help: $first" || bad "$t --help rc=$rc first=$first"
