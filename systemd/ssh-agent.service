@@ -4,6 +4,8 @@ Documentation=man:ssh-agent(1)
 
 [Service]
 Type=simple
+# A stale socket makes `ssh-agent -D -a` exit 1; clear it before start.
+ExecStartPre=-/bin/rm -f %h/.ssh/agent.sock
 ExecStart=/usr/bin/ssh-agent -D -a %h/.ssh/agent.sock
 Restart=on-failure
 RestartSec=2
