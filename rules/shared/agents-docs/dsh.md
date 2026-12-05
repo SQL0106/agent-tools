@@ -7,7 +7,7 @@
 
 本节描述的是**另一个 agent**（DSH）的配置，opencode 不需要、也不应该照做。
 
-- **指令共享**：`~/.dsh/AGENTS.md` 是 `~/AGENTS.md` 的软链（**不是**通法 `~/.config/opencode/AGENTS.md`）；改 `~/AGENTS.md` 两边生效（DSH 下一轮即读到）。
+- **指令共享**：DSH 的 `dsh-agent-instructions` **不解析 `@import`**，入口必须是普通文件，所以 `~/.dsh/AGENTS.md` 不是软链，由 `dsh-agents-gen`（`~/agent-tools/bin/`）生成，内容 = 共享 `~/.config/opencode/AGENTS.md` + 本机 `~/AGENTS.md` + DSH 专属 `~/.dsh/AGENTS.dsh.md`（三段以 HTML 注释分隔，**不要手改入口**）；改共享或本机层后重跑生成器，`--check` 校验（rc=0 一致）。
 - **记忆**：DSH 用官方插件 `dsh-supermemory`，工具是 `memory_search` / `memory_save` / `memory_forget`，每轮 `agent/pre-step` 自动召回；容器 tag 已设为 `opencode`，与 opencode 共用同一批记忆。
 - **MCP 动态挂载**：`mcpctl`（`~/.local/bin/mcpctl`）看状态、`mcpctl on|off <名>` 切换、`on-all`/`off-all` 批量；改完自动 touch `~/.dsh/profiles/web/cordis.patch.yml` 热重载。只常驻 `mihomo` 和 `deepseek`，其余（`fetch`/`filesystem`/`chrome-devtools`/`playwright`/`dexsql`/`psy-dev`）用时再挂——每挂一个都要为它的工具定义付 token。
 - **压缩**：没有 `compress` 工具，靠 `dsh-compaction-basic` 自动阈值（1M 窗口的 80%）+ `/compact` 手动压。
