@@ -10,11 +10,12 @@
 - 动 LSPosed/libxposed 相关代码前，先读下表至少一处，并在 handoff/brief 里写三行：**读了哪个源 / 原文要点 / 对应本任务哪一条**。
 - 不确定就查真源；**不许凭印象写 API 名、入口文件名、生命周期顺序**。
 - 产物仍须过 `tools/verify-api.sh`；那是兜底闸门，不替代阅读。
+- **优先级**：`libxposed/api` 源码 > `libxposed/example` 工程 > 本机 v0.5.4 模板 > wiki。wiki 只写到 API 101，凡 102 相关行为与源码冲突，一律以源码为准。
 
 | 源 | URL | 用途 |
 |---|---|---|
-| ⭐ 官方开发指南 | https://github.com/LSPosed/LSPosed/wiki/Develop-Xposed-Modules-Using-Modern-Xposed-API | 模块格式、入口文件名、生命周期顺序、配置键——**唯一权威说明**，先读这个 |
-| ⭐ API 仓库 | https://github.com/libxposed/api | `io.github.libxposed.api` 源码与 README：依赖坐标 `compileOnly("io.github.libxposed:api:102.0.0")`、R8 规则、Javadoc 入口 |
+| ⭐ 官方开发指南 | https://github.com/LSPosed/LSPosed/wiki/Develop-Xposed-Modules-Using-Modern-Xposed-API | 模块格式、入口文件名、生命周期顺序、配置键；**只写到 API 101（2026-12-05 核实），102 差异以源码为准，不要当唯一权威** |
+| ⭐ API 仓库（源码，最高权威） | https://github.com/libxposed/api | `io.github.libxposed.api` 源码与 README：依赖坐标 `compileOnly("io.github.libxposed:api:102.0.0")`、R8 规则、Javadoc 入口；`package-info.java`/`XposedModuleInterface.java` 里能搜到 `autoHotReload`、`exceptionMode` 等未公开键 |
 | ⭐ 官方示例模块 | https://github.com/libxposed/example | 可直接对照的完整工程（Gradle + META-INF + 入口类） |
 | ⭐ 本机可抄模板 | `/home/SQL916/projects/melody-unlock-xposed/` | 已在本机 CI 出过包：`build.sh`、`.github/workflows/`、`module/META-INF/xposed/`；用 `module-new` 整份复制改参数 |
 | Javadoc | https://libxposed.github.io/api/ | 类型与回调签名 |
