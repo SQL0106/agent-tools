@@ -5,6 +5,8 @@
 
 ## SSH（rsh / wsh / sess）
 - **选哪个**：Linux 单条命令 → `rsh host '<cmd>'`；Windows 单条 → `wsh host '<pwsh>'`；要保留 `cd`/env 或批量 → `rsh --sess host '<cmd>'` / `wsh --sess host '<pwsh>'`；交互登录 → `rsh host`。不要用裸 `ssh host '<cmd>'`（zsh 咬 bash 语法、Windows 吞退出码）。
+- **例外（可直接用 `ssh`）**：`scp` / `rsync` 传文件、`ssh -N -L/-R` 端口转发、`ssh-keygen -R` 等纯本机操作；`ssh` 只作为 `rsh`/`wsh` 的底层实现，不手写远程命令。
+- **长传输/长任务放后台跑**，只看速率或结果，不反复轮询；小查询用 `rsh`（约 0.2s），不要用会阻塞的裸 `ssh`。
 - Key `~/.ssh/Keys/id_ed25519`（**有 passphrase**），passphrase 在 `SSH_PASS`，**绝不 echo**。`~/.ssh/config` 的 `Host *` 已设 `IdentityAgent ~/.ssh/agent.sock` + `ControlMaster auto`（`ControlPath ~/.ssh/cm/%C`、`ControlPersist 30m`）→ 直接 `ssh`/`scp`/`git` 即可。agent 挂了：`systemctl --user enable --now ssh-agent && ~/.local/bin/ssh-unlock`。
 - **铁律：远端登录 shell 可能是 zsh，模型知识默认 bash → 一律显式落 bash**。`rsh`/`sess` 已内置（`bash --noprofile --norc`）；要原生 zsh 才加 `rsh -n`。
 - `rsh`（`~/.local/bin/rsh`）：`rsh -f host <file|->` 把本地脚本喂 `bash -s`（引号/换行/中文免转义）、`rsh -s host <cmd>` 走远端 `sudo -n`。命令本地 base64 后远端解码，绕开引号地狱。

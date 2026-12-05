@@ -8,7 +8,7 @@
 - 全局配置 `~/.config/opencode/opencode.json(c)`；项目配置任意目录的 `opencode.json(c)` 或 `.opencode/opencode.json(c)`（从根向下合并，`.opencode` 覆盖直接配置）。TUI 设置（主题/键位/输入）在 `~/.config/opencode/cli.json`，**不是** `opencode.json`。
 - 排障入口：`opencode service status`、`opencode api get /api/info`、`~/.local/share/opencode/log/opencode.log`（`grep -a`，按 `role=cli` / `role=server` 分）。
 - 当前插件（`plugins` 字段）：`@kkchengg/opencode-redact@latest`、`opencode-supermemory`、`@tarquinen/opencode-dcp@latest`、本地 `subagent-guard`（`~/.config/opencode/plugins/subagent-guard/`）。
-- `opencode upgrade` 在本机代理下会超时 → 用 `oc-update` 别名（脚本 `~/.local/bin/oc-update.sh`；本机安装形态与细节见 `~/agents-docs/opencode-local.md`）。
+- `opencode upgrade` 在本机代理下会超时 → 用 `oc-update` 别名（脚本 `~/.local/bin/oc-update`；本机安装形态与细节见 `~/agents-docs/opencode-local.md`，该机若无 `agents-docs/` 则以 `command -v opencode` / `opencode --version` 实测）。
 - 每个项目的会话历史跟 `project` 绑定：**在哪个目录 `opencode`，会话就落哪个项目**；跨项目用 `Ctrl+O`（同时列 recent sessions 与 projects）。`opencode session list` 只列当前项目；`opencode stats --project <id|.>`。搬迁会话用 `session_move` 工具（会同时改 `directory` 与 project 绑定），不要用 export/import（会换新 ID）。
 
 ## subagent-guard（2026-12-05 包 J 落地；同日修正 prompt/states 缺陷）

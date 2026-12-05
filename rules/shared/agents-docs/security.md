@@ -21,7 +21,7 @@
 - 远端主机若配了子集，可用 `rsh -s <host> <cmd>`（内部 `sudo -n`）。
 
 ## 内容脱敏（opencode-redact，v2 插件）
-- 插件 `@kkchengg/opencode-redact`（v2.0.18+，用 `prompt` / `context` / `tool.execute.before` 钩子），替代 v1 的 `opencode-vibeguard`（v2 插件 API 变了，v1 插件加载不了）。
+- 插件 `@kkchengg/opencode-redact`（v2 插件 API，支持 `prompt` / `context` / `tool.execute.before` 钩子；版本以插件管理实测），替代 v1 的 `opencode-vibeguard`（v2 插件 API 变了，v1 插件加载不了）。
 - **内置规则、无配置文件**：aws/gcp/github/gitlab/openai/anthropic/slack/stripe/npm/pypi token、jwt、private-key、`credential`（形如 `password: …`、`api_key=…`、`secret=…`、`token: …`）。占位符 `[REDACTED:<rule>:<指纹>]`：发送前替换、工具执行前还原。
 - **不脱敏**：IPv4、邮箱、手机号、身份证、UUID、MAC；**也不支持自定义关键词** → sudo/WiFi 密码等只能靠铁律（不打印、不落盘）。
 - 失效场景：服务重启后旧历史里的占位符无法还原；base64/分段/非 `key = value` 形式的密码不匹配。
