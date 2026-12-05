@@ -14,7 +14,7 @@
 
 | 要做的事 | 读哪个文件 |
 |---|---|
-| 记忆分层、上下文压缩、长期记忆、历史查询（`ah` M2；当前 sqlite 只读） | `~/.config/opencode/agents-docs/context-memory.md` |
+| 记忆分层、上下文压缩、长期记忆、历史查询（`session-search`；任意 SQL 用 `sqlite3 -readonly`） | `~/.config/opencode/agents-docs/context-memory.md` |
 | 子代理契约、共享规则层 git 同步 | `~/.config/opencode/agents-docs/subagents.md` |
 | 行为总则：不确定/对外确认、工具选择、禁全盘、Git、语言；GitHub `gh` 与禁 curl | `~/.config/opencode/agents-docs/general.md`（GitHub 细节见同目录 `gh.md`） |
 | SSH `rsh`/`wsh`/`sess` 全部参数与坑；密钥、sudo、内容脱敏 | `~/.config/opencode/agents-docs/ssh-tools.md`（密钥与脱敏见同目录 `security.md`） |
