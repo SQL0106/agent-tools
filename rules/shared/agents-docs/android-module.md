@@ -22,12 +22,14 @@
 - 参考实现（可直接抄骨架）：`~/projects/melody-unlock-xposed/` —— `build.sh`、`ci.sh`、`.github/workflows/build.yml`、`module/META-INF/`。
 - API stub：`~/projects/*/libs/libxposed-api-102.jar`。
 
-## 2. 启用只能用户手动
+## 2. 启用：寄生管理器 + 用户本人操作
 
-- APK 装好后是**停用态**；必须用户本人在 LSPosed 管理器里启用。
-- agent **禁止**改 `/data/adb/lspd/config/modules_config.db`，也禁止任何「自动启用」手段：会破坏已有模块配置。
-- 交付时必须给出精确点击路径（管理器包名 → 模块 → 启用 → 保存），并说明是否需要重启应用/手机。
-- `scope.list` + `staticScope=true` 能让管理器预填作用域，用户只需点启用。
+- APK 装好后是**停用态**；启用/作用域/重启全部由用户本人完成。
+- **不要安装 LSPosed 管理器 APK**。自 1.6.x 起 LSPosed 就没有「实体管理器」：manager 是**寄生**的，由 daemon 通过 Shell（`app_process`，伪装系统应用）拉起，`manager.apk` 留在模块目录里是被寄生加载用的，`pm install` 成普通应用属于早已弃用的做法，且会干扰寄生入口。
+- 用户侧入口（按设备现况选）：拨号盘 `*#*#5776733#*#*`、常驻通知、桌面快捷方式、KernelSU/Magisk 模块动作（`action.sh` 广播 `android_secret_code://5776733`）。
+- `lspctl`（`/data/adb/modules/zygisk_lsposed/lspctl`）依赖 Android runtime 与开发者模式，realme/Android 17 实测不可用；它自述也「不是稳定控制协议，别拿来做无人值守集成」。不要把它当常规入口，更不要拿它代用户启用。
+- agent **禁止**改 `/data/adb/lspd/config/modules_config.db`，禁止任何「自动启用」手段；禁止擅自 `pm install`/`pm uninstall` 任何应用（包括管理器、依赖、调试工具）。
+- 交付时只写「用户自己怎么打开管理器」，不替用户点、不替用户装。
 
 ## 3. 禁止本地编译
 

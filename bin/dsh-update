@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+# dsh-update — 一键更新 DeepSeek Harness（DSH）本体 + 各 profile 插件（跨机通用）
+#
+# 与 oc-update 对齐：显式查版本、显式比对、失败明确报错并给回滚命令，
+# 不走 `npm update -g` 那种「装到一半留下半残」的路径（踩过 dsh.broken-*）。
+#
+# 两种安装形态自动识别（不用改脚本）：
+#   * arm64 主机：prefix = ~/.local/node24（隔离 Node 24；registry.npmjs.org 不可达 → 自动落到 npmmirror）
+#   * x86_64 主机：prefix = ~/.local（系统 node + npm，registry = npmjs）
+#
+# profile 插件：opencode ACP 桥（那个独立发布的 acp 委派插件）已于 2026-11-10 拆除，
+# 不再做「跟随本体版本对齐」；github: 依赖（dsh-supermemory）由
+# `dsh plugin --profile <p> update`（= pnpm update）刷新。
+#
+# 用法：
+#   dsh-update               # 更新到 registry 的 latest
+#   dsh-update --check       # 只查版本与将要执行的动作，不装
+#   dsh-update --restart     # 完成后重启 dsh-web.service
+#   dsh-update --skip-plugins
+#   dsh-update --tag next    # 指定 dist-tag（next / alpha / <具体版本号>）
+#   dsh-update --force       # registry 的 latest 不比当前新时也强行装
+#   DSH_PREFIX=/path        # 强制安装前缀
+set -uo pipefail
+
+log()  { printf '\033[38;5;214m==> %s\033[0m\n' "$*"; }
+warn() { printf '\033[0;31m!!! %s\033[0m\n' "$*" >&2; }
+ok()   { printf '    %s\n' "$*"; }
+
+CHECK=0 RESTART=0 SKIP_PLUGINS=0 FORCE=0 TAG=latest WEB_WAS_ACTIVE=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --check | -n)   CHECK=1 ;;
+        --restart)      RESTART=1 ;;
+        --skip-plugins) SKIP_PLUGINS=1 ;;
+        --force)        FORCE=1 ;;
+        --tag)          TAG="${2:?--tag 需要一个值}"; shift ;;
+        -h | --help)    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) warn "未知参数: $1（--help 看用法）"; exit 2 ;;
+    esac
+    shift
+done
+
+# ---- 选 node/npm：有 ~/.local/node24 就用隔离的 Node 24，否则用系统 node ---
+if [ -d "$HOME/.local/node24" ]; then
+    for d in "$HOME"/.local/node24/node-v*/bin; do [ -d "$d" ] && PATH="$d:$PATH"; done
+    PATH="$HOME/.local/node24/bin:$PATH"
+fi
+export PATH
+
+# ---- 找安装前缀（能从 `dsh` 的符号链接推出来最好，否则试常见前缀）--------------
+find_prefix() {
+    local p cand
+    p="$(command -v dsh 2>/dev/null || true)"
+    if [ -n "$p" ]; then
+        p="$(readlink -f "$p" 2>/dev/null || true)"
+        case "$p" in
+            */lib/node_modules/@deepseek-ai/dsh/*) printf '%s\n' "${p%%/lib/node_modules/@deepseek-ai/dsh/*}"; return 0 ;;
+        esac
+    fi
+    for cand in "$HOME/.local/node24" "$HOME/.local" "$HOME/.npm-global" /usr/local; do
+        [ -f "$cand/lib/node_modules/@deepseek-ai/dsh/package.json" ] && { printf '%s\n' "$cand"; return 0; }
+    done
+    return 1
+}
+
+PREFIX="${DSH_PREFIX:-$(find_prefix || true)}"
+if [ -z "$PREFIX" ] || [ ! -f "$PREFIX/lib/node_modules/@deepseek-ai/dsh/package.json" ]; then
+    warn "找不到已安装的 @deepseek-ai/dsh（可用 DSH_PREFIX=... 指定安装前缀）"
+    exit 1
+fi
+
+ver_of() { "$1" --version 2>/dev/null | awk '{print $NF}' | sed 's/^v//'; }
+current="$(ver_of dsh)"
+log "当前 DSH: ${current:-unknown}   前缀: $PREFIX   registry: $(npm config get registry 2>/dev/null)"
+
+# ---- 查 registry：谁答得快/新就用谁 ------------------------------------------
+fetch_meta() { curl -fsSL --connect-timeout 6 --max-time 40 "$1" 2>/dev/null; }
+json_tag() { python3 -c 'import sys,json;d=json.load(sys.stdin);print((d.get("dist-tags") or {}).get(sys.argv[1],""))' "$1"; }
+json_has() { python3 -c 'import sys,json;d=json.load(sys.stdin);sys.exit(0 if sys.argv[1] in (d.get("versions") or {}) else 1)' "$1"; }
+
+REGS=("$(npm config get registry 2>/dev/null || echo https://registry.npmjs.org/)")
+REGS+=("https://registry.npmjs.org/" "https://registry.npmmirror.com/")
+
+log "查询 @deepseek-ai/dsh 的 dist-tag: $TAG …"
+declare -A REGVER=()
+best=""
+for reg in "${REGS[@]}"; do
+    reg="${reg%/}"
+    [ -n "$reg" ] || continue
+    [ -n "${REGVER[$reg]:-}" ] && continue
+    meta="$(fetch_meta "$reg/@deepseek-ai/dsh")" || continue
+    v="$(printf '%s' "$meta" | json_tag "$TAG" 2>/dev/null)" || continue
+    [ -n "$v" ] || continue
+    REGVER[$reg]="$v"
+    ok "$reg -> $v"
+    if [ -z "$best" ] || [ "$(printf '%s\n%s\n' "$best" "$v" | sort -V | tail -1)" = "$v" ]; then
+        best="$v"
+    fi
+done
+
+if [ -z "$best" ]; then
+    warn "两个 registry 都拿不到 $TAG 版本（网络/代理问题），未做任何改动"
+    exit 1
+fi
+
+REG=""
+for reg in "${REGS[@]}"; do
+    reg="${reg%/}"
+    [ "${REGVER[$reg]:-}" = "$best" ] && { REG="$reg"; break; }
+done
+
+# node 版本（npm 只会 EBADENGINE 警告，不拦安装；这里显式提醒）
+if [ -n "$REG" ]; then
+    req_node="$(fetch_meta "$REG/@deepseek-ai/dsh" | python3 -c 'import json,sys
+d=json.load(sys.stdin)
+print((((d.get("versions") or {}).get(sys.argv[1]) or {}).get("engines") or {}).get("node",""))' "$best" 2>/dev/null)"
+    if [ -n "$req_node" ]; then
+        req_major="$(printf '%s' "$req_node" | grep -o '[0-9]\+' | head -1)"
+        cur_v="$(node -v 2>/dev/null | tr -d v)"
+        cur_major="${cur_v%%.*}"
+        if [ -n "$req_major" ] && [ -n "$cur_major" ] && [ "$cur_major" -lt "$req_major" ]; then
+            warn "本体 $best 要求 node $req_node，当前 v$cur_v：npm 只会警告，但运行时可能异常"
+        fi
+    fi
+fi
+
+if [ "$current" = "$best" ] && [ "$FORCE" = 0 ]; then
+    log "本体已是最新（$best）"
+    best=""
+elif [ -n "$current" ] && [ "$(printf '%s\n%s\n' "$current" "$best" | sort -V | tail -1)" != "$best" ] && [ "$FORCE" = 0 ]; then
+    log "registry 的 $TAG 版本 $best 不比当前 $current 新，跳过本体更新（--force 可强制）"
+    best=""
+else
+    log "本体将更新: ${current:-unknown} -> $best（来自 $REG）"
+fi
+
+if [ "$CHECK" = 1 ]; then
+    log "--check：不安装。dry-run 结束。"
+    exit 0
+fi
+
+# ---- 本体 ----------------------------------------------------------------
+if [ -n "$best" ]; then
+    # 先停 dsh-web：它跑着旧代码时 npm 替换目录会 ENOTEMPTY / EBUSY，装完再拉起来
+    if systemctl --user is-active --quiet dsh-web 2>/dev/null; then
+        WEB_WAS_ACTIVE=1
+        log "暂停 dsh-web.service（避免 npm 替换目录时失败）…"
+        systemctl --user stop dsh-web || true
+    fi
+    # 清理上次中断遗留的 npm 临时目录（存在就会报 ENOTEMPTY: rename ... .dsh-XXXXXXXX）
+    if [ -d "$PREFIX/lib/node_modules/@deepseek-ai" ]; then
+        while IFS= read -r stale; do
+            [ -n "$stale" ] || continue
+            warn "清理 npm 遗留临时目录: $stale"
+            rm -rf -- "$stale"
+        done < <(find "$PREFIX/lib/node_modules/@deepseek-ai" -maxdepth 1 -name '.dsh-*' 2>/dev/null)
+    fi
+    SUDO=""
+    [ -w "$PREFIX/lib/node_modules" ] || SUDO="sudo"
+    NICE=()
+    # 手机/ARM 类主机的供电限制：限 2 核 + nice 19，避免大安装的电流尖峰
+    if [ -d /sys/class/power_supply/pm8150b-charger ] && command -v taskset >/dev/null 2>&1; then
+        NICE=(taskset -c 0,1 nice -n 19)
+    fi
+    npm_args=(install -g --prefix "$PREFIX" --no-audit --no-fund --registry "$REG" "@deepseek-ai/dsh@$best")
+    log "安装 @deepseek-ai/dsh@$best …"
+    if [ -n "$SUDO" ]; then
+        if [ -n "${SUDO_PASS:-}" ]; then
+            printf '%s\n' "$SUDO_PASS" | sudo -S -p '' "${NICE[@]}" npm "${npm_args[@]}"
+        else
+            sudo "${NICE[@]}" npm "${npm_args[@]}"
+        fi
+    else
+        "${NICE[@]}" npm "${npm_args[@]}"
+    fi
+    rc=$?
+    hash -r 2>/dev/null || true
+    now="$(ver_of dsh)"
+    if [ "$rc" = 0 ] && [ "$now" = "$best" ]; then
+        log "本体已更新 -> $now"
+    else
+        warn "本体更新失败（npm rc=$rc，实测 ${now:-unknown}，期望 $best）"
+        warn "回滚/重装: npm install -g --prefix $PREFIX @deepseek-ai/dsh@${current:-<旧版本>}"
+        if [ "$SKIP_PLUGINS" = 1 ]; then exit 1; fi
+        warn "仍继续尝试对齐 profile 插件…"
+    fi
+    target="$best"
+else
+    target="$current"
+fi
+
+# ---- profile 插件 --------------------------------------------------------
+if [ "$SKIP_PLUGINS" = 0 ]; then
+    for pj in "$HOME"/.dsh/profiles/*/package.json; do
+        [ -f "$pj" ] || continue
+        prof="$(basename "$(dirname "$pj")")"
+        # 2026-11-10：不再对齐 ACP 委派插件（opencode acp 桥）—— 已按用户决定拆除，
+        # 任何 profile 都不该再装它（旧段会给仍带该依赖的 profile 重新装回来）。
+        log "profile [$prof]: pnpm update（刷新 github: 依赖等）…"
+        dsh plugin --profile "$prof" update || warn "profile [$prof] pnpm update 失败（不影响本体）"
+    done
+fi
+
+# ---- 验证与生效 ----------------------------------------------------------
+log "验证 profile 配置能否组装（不改配置、不挂进程）…"
+for pj in "$HOME"/.dsh/profiles/*/package.json; do
+    [ -f "$pj" ] || continue
+    prof="$(basename "$(dirname "$pj")")"
+    if timeout 180 dsh --profile "$prof" --dump-config >/dev/null 2>&1; then
+        ok "profile [$prof] 组装正常"
+    else
+        warn "profile [$prof] --dump-config 失败，检查 ~/.dsh/profiles/$prof/cordis.patch.yml 是否要跟着版本改"
+    fi
+done
+
+if [ "$WEB_WAS_ACTIVE" = 1 ] || [ "$RESTART" = 1 ]; then
+    if systemctl --user is-active --quiet dsh-web 2>/dev/null && [ "$RESTART" = 0 ]; then
+        :
+    else
+        log "重启 dsh-web.service …"
+        systemctl --user restart dsh-web
+        sleep 3
+        if systemctl --user is-active --quiet dsh-web; then ok "dsh-web 已用新版本重新跑起来"; else warn "dsh-web 重启后没起来，看 journalctl --user -u dsh-web -n 50"; fi
+    fi
+elif systemctl --user is-active --quiet dsh-web 2>/dev/null; then
+    log "提示：dsh-web 正在运行，重启后才用上新版本：systemctl --user restart dsh-web"
+fi
+
+log "完成。"
