@@ -8,10 +8,21 @@
 #   归档内: package/bin/opencode -> 安装到 ~/.opencode/bin/opencode
 #
 # 两种安装形态自动识别：
-#   * npm 全局（x86_64 主机：/usr/local/bin/opencode -> ../lib/node_modules/@opencode/cli/bin/opencode.exe）→ sudo npm i -g
+#   * npm 安装（x86_64 主机：/usr/local/bin/opencode -> ../lib/node_modules/@opencode/cli/bin/opencode.exe）→ --omit=optional 装进 /usr/local/lib（不用 `-g`，见下）
 #   * 独立二进制（ARM64 主机：/usr/local/bin/opencode 是 ~/.opencode/bin 的符号链接）→ 下 tgz 原子替换
 # 升级后会回读 `command -v opencode` 的真实版本：若 PATH 上还有更旧的重复安装，会明确报出来
 # （x86_64 主机踩过：~/.opencode/bin/opencode 2.0.32 排在 PATH 前面，npm 已升到 2.1.1 但命令还是旧的）。
+#
+# npm 安装只装「首选」平台变体（2026-12-05）：
+#   @opencode/cli 的 optionalDependencies 把全部平台/变体都列上（linux-x64 就有 glibc/musl ×
+#   baseline/普通 4 个），默认安装一次拉 ~1.1G，实际只有 1 个在用。
+#   ⚠️ `npm i -g` 上加 --omit=optional 是**无效**的（npm 10 实测：照样装 4 个变体；arborist 的
+#   shouldOmit 只对 project root 生效，全局树不是 project root）。所以这里不用 `-g`，改用
+#   `npm i --omit=optional --no-save --prefix /usr/local/lib`：落盘布局与全局安装完全一致
+#   （$NPM_GLOBAL_DIR），--omit=optional 生效、只装本体（~270M），还能顺手 prune 掉以前多装的
+#   变体；平台变体由包内 postinstall.mjs 按「平台/arch + AVX2 + musl」挑首选那份下载到临时目录
+#   并硬链成 bin/opencode.exe，首选不可用时按优先级回退（baseline / musl）。
+#   /usr/local/bin/opencode 的符号链接保持有效。独立二进制分支（aarch64）不变。
 set -uo pipefail
 
 case "${1:-}" in
@@ -80,14 +91,17 @@ if [ -z "$latest" ]; then
 elif [ "$latest" = "$current" ]; then
     log "本体已是最新（$current）"
 elif [ -d "$NPM_GLOBAL_DIR" ] && command -v npm >/dev/null 2>&1; then
-    log "npm 全局安装模式 -> npm i -g @opencode/cli@$latest"
+    # 用非全局 --prefix 装进 /usr/local/lib：布局同全局安装，但 --omit=optional 才真正生效
+    # （npm 10 的 `npm i -g` 会无视它，把 4 个 linux-x64 变体全装上，~1.1G）。
+    # --no-save 保持 /usr/local/lib 只有 node_modules（与全局安装一致，不生成 package.json）。
+    log "npm 安装模式（--omit=optional，只装首选平台变体）-> @opencode/cli@$latest"
     if [ -n "${SUDO_PASS:-}" ]; then
-        printf '%s\n' "$SUDO_PASS" | sudo -S -p '' npm i -g "@opencode/cli@$latest" || warn "npm 安装失败"
+        printf '%s\n' "$SUDO_PASS" | sudo -S -p '' npm i --omit=optional --no-save --prefix "$(dirname "$NPM_GLOBAL_DIR")" "@opencode/cli@$latest" || warn "npm 安装失败"
     else
-        sudo npm i -g "@opencode/cli@$latest" || warn "npm 安装失败"
+        sudo npm i --omit=optional --no-save --prefix "$(dirname "$NPM_GLOBAL_DIR")" "@opencode/cli@$latest" || warn "npm 安装失败"
     fi
     hash -r 2>/dev/null || true
-    log "本体 -> $(ver_of "$NPM_GLOBAL_DIR/bin/opencode")  (需重启 opencode 才生效)"
+    log "本体 -> $(ver_of "$NPM_GLOBAL_DIR/bin/opencode.exe")  (需重启 opencode 才生效)"
 else
     log "最新版本: $latest   独立二进制模式（$TARGET）"
     if [ -L "$BIN" ]; then
