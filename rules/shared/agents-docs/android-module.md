@@ -3,12 +3,36 @@
 > 2026-12-05 定稿。来源：realme 上写 aiunit-asr 模块（给录音机进程注入本地 ASR），因格式、作用域、编译方式、启用方式连返三次工。
 > 触发词：LSPosed / Xposed / hook 安卓应用 / APK 打包 / 模块开发。
 
+## 0. 真源（开工前必读，不许凭骨架猜）
+
+| 源 | URL | 用途 |
+|---|---|---|
+| API 仓库 README | https://github.com/libxposed/api | 依赖坐标 `compileOnly("io.github.libxposed:api:102.0.0")`、R8 规则、文档入口 |
+| 官方开发指南 | https://github.com/LSPosed/LSPosed/wiki/Develop-Xposed-Modules-Using-Modern-Xposed-API | 格式/生命周期/配置键，**唯一权威说明** |
+| Javadoc | https://libxposed.github.io/api/ | 类型与回调签名 |
+| 官方示例模块 | https://github.com/libxposed/example | 可直接对照的完整工程 |
+| 官方 helper 库 | https://github.com/libxposed/helper | 免手写反射/工具集的友好开发包 |
+| 官方 service 库 | https://github.com/libxposed/service | 动态申请作用域、RemotePreferences/Remote Files、查框架版本 |
+| 作用域说明 | https://github.com/LSPosed/LSPosed/wiki/Module-Scope | 静态/动态作用域 |
+| 使用说明（中文） | https://github.com/LSPosed/LSPosed/wiki/%E5%A6%82%E4%BD%95%E4%BD%BF%E7%94%A8 | 用户侧入口 |
+
+指南要点（2026-12-05 实读，原文摘录）：
+
+- Java 入口用 `META-INF/xposed/java_init.list`（老式是 `assets/xposed_init`）；native 入口用 `META-INF/xposed/native_init.list`。文件放 `src/main/resources/META-INF` 由 Gradle 自动打包。
+- 不再有 metadata：模块名用 `android:label`，描述用 `android:description`，作用域用 `META-INF/xposed/scope.list`（一行一个包名），模块配置用 `META-INF/xposed/module.prop`（Java properties 格式）。
+- 入口 `implements io.github.libxposed.api.XposedModule`；构造器不再接收 `XposedInterface`/`ModuleLoadedParam`，框架自动 `attachFramework(XposedInterface)`；**不得在 `onModuleLoaded()` 之前做初始化**。
+- Hook API 改为 OkHttp 风格拦截器链 `Hooker<T>` / `intercept(Chain<T>)`，返回 `HookBuilder` 配优先级与异常模式；框架不再提供 `XposedHelpers`，用 `libxposed/helper`。
+- 资源 hook **已移除**；模块 App 自身不再被 hook。
+- `module.prop` 公开文档只列 `minApiVersion`（必填）、`targetApiVersion`（必填）、`staticScope`（可选，表示用户不得把模块应用到 scope 之外的 app）。
+- 动态作用域、跨 App 共享偏好/blob、查框架名与版本：注册 service listener，见 `libxposed/service`。
+
 ## 1. 模块格式：libxposed API 102
 
 不要用老式 Xposed API（`IXposedHookLoadPackage` + `assets/xposed_init`）。现行格式：
 
 - 入口类 `extends io.github.libxposed.api.XposedModule`，实现 `onModuleLoaded(ModuleLoadedParam)` / `onPackageLoaded(PackageLoadedParam)`；目标进程里用 `param.getDefaultClassLoader()` 取类。
 - 元数据三件套放 `META-INF/xposed/`，由打包脚本 `cp -r module/META-INF build/pkg/` 带进 APK：
+  - 模块**名**取 `android:label`、**描述**取 `android:description`，两者都必须在 `<application>` 上挂 `@string/…`（只在 `res/values/strings.xml` 里写字符串、Manifest 不引用 = 界面上没有名字/描述，`aapt dump badging` 也不会出现 `application-description`）。
   - `scope.list`：每行一个目标包名——**作用域必须写在这里**；漏写 = 管理器里没有作用域。
   - `java_init.list`：入口类全名。
   - `module.prop`：
@@ -16,9 +40,8 @@
     minApiVersion=102
     targetApiVersion=102
     staticScope=true
-    exceptionMode=protective
-    autoHotReload=false
     ```
+    > `exceptionMode`、`autoHotReload` 这两个键**不在公开文档里**，只在 API 源码（`api/src/main/java/io/github/libxposed/api/package-info.java`、`XposedModuleInterface.java`）能搜到；语义未核实前不要照抄。
 - 参考实现（可直接抄骨架）：`~/projects/melody-unlock-xposed/` —— `build.sh`、`ci.sh`、`.github/workflows/build.yml`、`module/META-INF/`。
 - API stub：`~/projects/*/libs/libxposed-api-102.jar`。
 
