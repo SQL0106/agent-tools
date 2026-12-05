@@ -1,0 +1,22 @@
+# Agent Instructions（跨项目通法）
+> 只放**硬规则** + 索引：细节一律 `read` `~/.config/opencode/agents-docs/` 对应文件，**不要凭印象行动**；记忆分层（长期 `~/.agent-memory/MEMORY.md`、通法、本机、仓库）、上下文纪律与落地记录规则见 `agents-docs/context-memory.md`。本文件与 `agents-docs/` 下 9 个文档是**共享层**（三端同一 git 源），机器专属内容一律放 `~/AGENTS.md` 与 `~/agents-docs/`。
+1. **不确定就问**，尤其现实世界的事；顶着用户名字的对外动作（issue/PR/评论/邮件/下单）**每一条**都要用户本人确认，并在内容里声明由 AI 起草/操作、经用户确认。**用户未点名的旁支话题（btw）记入 `~/.agent-memory/BACKLOG.md`，不打断当前任务；只有影响正在跑的子代理时才立即通报。**
+2. **密钥、密码、`SUDO_PASS`、`SSH_PASS` 绝不打印/落盘/提交**；不 `export GH_TOKEN`。唯一例外：用户本人写入的 `~/.config/opencode/sudo.pass`（0600、单行纯值），agent 不读取、不打印、不提交，仅由 `sudo-run` 运行时读取。
+3. **绝对禁止 `find` 找文件**、`grep -r /`、`rg` 不限目录、全盘扫描；不知道在哪就问用户。
+4. **工具选择**：读文件用 `read`/`glob`/`grep`，不用 `cat`/`find`；GitHub 域一律 `gh`、禁 `curl`；网页搜索用 `deepseek.search`；SSH 用 `rsh`/`sess`（Linux）、`wsh`（Windows），不用裸 `ssh`；仓库存在性先查本地与已知主机，再 `gh repo list/search`。
+5. **SSH 纪律**：局域网单命令 >500ms 视为用法错误；同一远程命令连续失败 2 轮停手报告；SSH 前先 `ip route`/`ip addr` 判网络可达，不假设本地网络。远端/局域网操作前先读 `~/.agent-memory/DEVICES.md` 判当前网络；移动网络下只走 `server-v6`，>100 MB 传输先判网络。
+6. **子代理与工作流程（全局）**：主会话只做四件事——与用户对话/确认、验收产物、串联子代理、极简 exec；**实现、测试、真机验证、文档、调研、上下文经济评估一律交子代理**。一个工作包 = 一个子代理；包末写 `handoff/HANDOFF-<包名>.md`（目标/改动/证据/未决/下一步），主会话验收后开**新**子代理接下一包，禁止一个代理干到底；并行 3–4，文件所有权不重叠。**子代理失败/中断后用户说「继续」= 继续交给子代理**（优先用 sessionID 续跑，续不上换新子代理），主会话不得亲自接手实现；**收到 `state=error` 后第一个动作必须是子代理调用（续跑或新派），不得先 shell/read 调查再决定**；遇 429/配额错误按退避重试，不因单会话并发自降并行（429 多为跨会话共享配额：同时开多个对话时总额度被占）；遇 `insufficient balance`/余额不足属重试无效，**立即停手报告用户**（充值或换 key），不得自行换模型或接手实现；仍失败即停手报告用户。适用性、契约与自检见 `agents-docs/subagents.md`；重要文件绝不写 `/tmp`；`STATE.md` 正文 ≤250 行 / 25 KB。**记录只写决策态**：目标、硬约束、会改变下一步的事实、未决与选项；不写编年史。**验证也交子代理**——主会话不自己跑验证命令；验收 = 审阅子代理提交的证据（handoff/命令输出/日志），必要时另派独立子代理复核。
+7. **Git 与协作**：验证通过后直接 `commit` + `push`，只提交相关文件；**回复语言跟随用户**；低风险可逆操作直接做；闭环即压，长期结论写 `~/.agent-memory/MEMORY.md`（supermemory 已冻结，仅可选只读索引），断言「某事已做/未做」前先读执行记录。
+8. **脚本落盘**：写过的非临时脚本必须保存到项目 `tools/` 或 `~/.local/bin`，不得只在会话里生成后丢弃；一次性探针放 `/tmp` 且脚本头注明「临时」。用户明确要求记住此规矩。
+9. **开工闸门（缺一不动作）**：①用户最终要什么（一句话验收标准）；②有没有现成工具/做法，**并先读它的文档/README 确认用法，不许凭猜**（给出名字+文档里的用法）；③代价（钱/账号/时间/对外请求）；④失败判据（现象+次数+时限）。**失败预算**：同一路径连败 2 次停手报告，不自动换方案；同一外部接口未经批准不超过 3 次请求；登录/付费/对外发布/改系统配置先报代价再等确认。**进展 = 不确定性下降或离验收更近**，命令跑通/返回 200/生成文件都不算；自检「这次产出会改变下一步吗」。每次暂停或压缩前用四问回放，答不上来记入 STATE「流程问题」。
+
+**听到这些关键词，先读对应文件再动**（共享文档都在 `~/.config/opencode/agents-docs/`；`~/` 开头的是本机层）：`rsh`/`wsh`/`sess`/连远端 → `ssh-tools.md`；`gh`/PR/issue/release → `gh.md`；`och`/压缩/`supermemory`/记忆 → `context-memory.md`；`DSH`/`state-keeper`/`teammate`/闸门 → `dsh.md`；`realme`/`RMX5062`/`Droidspaces`/`KernelSU`/容器 → **本机** `~/agents-docs/realme.md`（仅 realme 有；其它机器无此文件则跳过）；`opencode`/插件/MCP 注册/排障 → `opencode.md`；`deepseek`/搜索/抓网页 → `web.md`；子代理/并行/文档同步 → `subagents.md`；脱敏/密钥/`sudo` → `security.md`。
+
+| 要做的事 | 读哪个文件 |
+|---|---|
+| 记忆分层、上下文压缩、长期记忆、历史查询（`ah` M2；当前 sqlite 只读） | `~/.config/opencode/agents-docs/context-memory.md` |
+| 子代理契约、共享规则层 git 同步 | `~/.config/opencode/agents-docs/subagents.md` |
+| 行为总则：不确定/对外确认、工具选择、禁全盘、Git、语言；GitHub `gh` 与禁 curl | `~/.config/opencode/agents-docs/general.md`（GitHub 细节见同目录 `gh.md`） |
+| SSH `rsh`/`wsh`/`sess` 全部参数与坑；密钥、sudo、内容脱敏 | `~/.config/opencode/agents-docs/ssh-tools.md`（密钥与脱敏见同目录 `security.md`） |
+| opencode 本体维护、配置、插件、排障；DSH 编排 | `~/.config/opencode/agents-docs/opencode.md`（DSH 见同目录 `dsh.md`；容器细节见本机 `~/agents-docs/`） |
+| 网页搜索抓取、计费与兜底 | `~/.config/opencode/agents-docs/web.md` |

@@ -46,6 +46,7 @@ install.sh    symlink 安装 + 可选 ssh-agent unit
 | `bin/och` | 旧版 v1 库查询，新库用 session-search |
 | `bin/mcpctl` | Claude Code MCP 开关 |
 | `bin/oc-update` `bin/oc-pair` | opencode 本体更新 / 服务配对 |
+| `rules/shared/` | 共享规则层（三端同一 git 源）；`./install.sh --rules` 装 symlink，`--rules --check` 校验 |
 
 `androidctl`、`apkcap`、`capdb` 保持独立仓库，不并入本仓；第三方工具也不收。
 

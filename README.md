@@ -36,6 +36,7 @@ cd ~/agent-tools
 - 同名旧文件（普通文件或指向别处的链接）先移到 `~/.local/bin/.bak-agent-tools-<YYYYMMDD>/`，再建链接。
 - `skills/session-search` 同样以 symlink 装到 `~/.config/opencode/skills/session-search`（旧的同名目录会备份到 `~/.config/opencode/skills/.bak-agent-tools-<YYYYMMDD>/`）。
 - 幂等：重复跑只报告「一致」，不动任何文件。
+- `rules/shared/` 是**共享规则层**（`AGENTS.md` + 9 个 `agents-docs/*.md`），用 `./install.sh --rules` 装成 `~/.config/opencode/` 下的 symlink。同步 = `git pull` + `--rules --check`；本机层（`~/AGENTS.md`、`~/agents-docs/`）永不由它触碰。
 
 ```sh
 ./install.sh --dry-run   # 只打印将做什么

@@ -1,18 +1,22 @@
 #!/bin/sh
 # agent-tools install.sh — 把本仓 bin/* 以符号链接装进 ~/.local/bin，
-# 并按需安装技能目录与常驻 ssh-agent。
+# 并按需安装技能目录、共享规则层与常驻 ssh-agent。
 #
 #   ./install.sh               # 装全部工具（symlink；同名旧文件先备份）
 #   ./install.sh --dry-run     # 只打印将做什么，不改动
 #   ./install.sh --check       # 只检查是否已一致，不改动（一致 exit 0）
 #   ./install.sh --agent       # 额外装 systemd user unit ssh-agent.service
+#   ./install.sh --rules       # 只装共享规则层 symlink 到 ~/.config/opencode/
+#   ./install.sh --rules --check    # 只检查共享规则 symlink 是否一致
+#   ./install.sh --rules --dry-run  # 只预览共享规则安装
 #
 # 环境变量：
 #   AGENT_TOOLS_BIN   安装目录（默认 ~/.local/bin；旧名 SSHKIT_BIN 兼容）
 #   AGENT_TOOLS_SKILL 技能目录（默认 ~/.config/opencode/skills/session-search）
 #
-# 幂等：已指向本仓的 symlink 不会重复处理（也不产生备份）；旧文件备份到
-#   <安装目录>/.bak-agent-tools-<YYYYMMDD>/（不进仓库、不提交）。
+# 幂等：本仓 symlink 不重复处理；旧文件/普通文件备份到
+#   <安装目录>/.bak-agent-tools-<YYYYMMDD>/；规则层备份到
+#   ~/.config/opencode/.bak-rules-<YYYYMMDD>/（均不进仓库）。
 # 备份目录/同名项已存在时自动改用 -2、-3…… 唯一目录，绝不覆盖或删除。
 set -eu
 
@@ -22,16 +26,24 @@ SKILL_SRC=$SRC/skills/session-search
 SKILL_DEST=${AGENT_TOOLS_SKILL:-$HOME/.config/opencode/skills/session-search}
 STAMP=$(date +%Y%m%d)
 BAK=$DEST/.bak-agent-tools-$STAMP
+RULES_SRC=$SRC/rules/shared
+RULES_DEST=$HOME/.config/opencode
+RULES_BAK=$RULES_DEST/.bak-rules-$STAMP
+# 共享规则清单（10 个）：新增共享文件必须同时进 rules/shared/ 与本清单。
+# 本机层 ~/AGENTS.md 与 ~/agents-docs/ 永不在此列。
+RULES_LIST="AGENTS.md agents-docs/context-memory.md agents-docs/dsh.md agents-docs/general.md agents-docs/gh.md agents-docs/opencode.md agents-docs/security.md agents-docs/ssh-tools.md agents-docs/subagents.md agents-docs/web.md"
 
 DRY=0
 CHECK=0
 AGENT=0
+RULES=0
 for a in "$@"; do
     case $a in
         --dry-run) DRY=1 ;;
         --check) CHECK=1 ;;
         --agent) AGENT=1 ;;
-        -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+        --rules) RULES=1 ;;
+        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
         *) echo "未知参数: $a（试试 --help）" >&2; exit 2 ;;
     esac
 done
@@ -114,30 +126,59 @@ link_one() {
     CHANGED=1
 }
 
-say "安装目录: $DEST"
-say "工具来源: $SRC/bin"
-say ""
-
-for f in "$SRC"/bin/*; do
-    [ -f "$f" ] || continue
-    n=${f##*/}
-    case $n in
-        *.bak|*.bak-*|*~|__pycache__) continue ;;
-    esac
-    link_one "$f" "$DEST/$n" "$n"
-done
-
-if [ -d "$SKILL_SRC" ]; then
+# 安装共享规则层：$RULES_SRC 下 10 个文件 -> $RULES_DEST 对应位置（symlink）。
+# 只处理 RULES_LIST 内的共享文件；本机层 ~/AGENTS.md 与 ~/agents-docs/ 永不在此列。
+rules_install() {
+    say "共享规则源: $RULES_SRC"
+    say "安装目录: $RULES_DEST"
     say ""
-    say "技能: $SKILL_DEST"
-    link_one "$SKILL_SRC" "$SKILL_DEST" "session-search (skill)" \
-        "$HOME/.config/opencode/skills/.bak-agent-tools-$STAMP"
+    for rel in $RULES_LIST; do
+        if [ ! -f "$RULES_SRC/$rel" ]; then
+            say "  源缺失: $rel（仓库 rules/shared 不完整）"
+            drift
+            continue
+        fi
+        link_one "$RULES_SRC/$rel" "$RULES_DEST/$rel" "$rel" "$RULES_BAK"
+    done
+    # 源里出现清单外的 md：提示补清单；--check 时算不一致。
+    for f in "$RULES_SRC"/AGENTS.md "$RULES_SRC"/agents-docs/*.md; do
+        [ -f "$f" ] || continue
+        rel=${f#"$RULES_SRC"/}
+        case " $RULES_LIST " in
+            *" $rel "*) ;;
+            *) say "  清单外文件: $rel（新增共享文件必须同时进 rules/shared/ 与 install.sh 清单）"; drift ;;
+        esac
+    done
+}
+
+if [ "$RULES" = 1 ]; then
+    rules_install
+else
+    say "安装目录: $DEST"
+    say "工具来源: $SRC/bin"
+    say ""
+
+    for f in "$SRC"/bin/*; do
+        [ -f "$f" ] || continue
+        n=${f##*/}
+        case $n in
+            *.bak|*.bak-*|*~|__pycache__) continue ;;
+        esac
+        link_one "$f" "$DEST/$n" "$n"
+    done
+
+    if [ -d "$SKILL_SRC" ]; then
+        say ""
+        say "技能: $SKILL_DEST"
+        link_one "$SKILL_SRC" "$SKILL_DEST" "session-search (skill)" \
+            "$HOME/.config/opencode/skills/.bak-agent-tools-$STAMP"
+    fi
 fi
 
 if [ "$CHECK" = 1 ]; then
     say ""
     if [ "$DRIFT" = 1 ]; then
-        say "结果: 有未一致项（跑 ./install.sh 安装）"
+        say "结果: 有未一致项（跑 ./install.sh 安装；规则层用 --rules）"
         exit 1
     fi
     say "结果: 已全部一致"
@@ -147,6 +188,11 @@ fi
 if [ "$DRY" = 1 ]; then
     say ""
     say "（--dry-run：以上未做任何改动）"
+    exit 0
+fi
+
+# 规则层模式到此结束，不打印工具 PATH 提示 / 不做 ssh-agent。
+if [ "$RULES" = 1 ]; then
     exit 0
 fi
 
