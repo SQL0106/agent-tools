@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# oc-bg — 后台开一个独立 opencode 会话，不阻塞当前会话。
+#
+#   oc-bg <名字> "<任务>" [额外 opencode run 参数...]
+#   oc-bg ls                 列出所有会话（含是否还在跑、sessionID）
+#   oc-bg log <名字>         跟随输出
+#   oc-bg stop <名字>        停止
+#
+# 为什么存在：`opencode run` 是阻塞式客户端，没有 detach 模式；直接丢后台会
+# 留下无法管理的句柄（子会话自己再派子代理时会长期 background_wait）。
+# 这里用 nohup + 把 JSON 事件流写文件，PID 与 sessionID 都落盘，随时可查可停。
+#
+# 环境变量：
+#   OC_BG_DIR   状态目录，默认 ~/.local/state/oc-bg
+
+set -uo pipefail
+
+DIR="${OC_BG_DIR:-$HOME/.local/state/oc-bg}"
+mkdir -p "$DIR"
+
+usage() {
+  cat <<'EOF'
+用法:
+  oc-bg <名字> "<任务>" [--file 路径]...   开新会话（立即返回）
+  oc-bg ls                                  列出
+  oc-bg log <名字>                          跟随输出
+  oc-bg stop <名字>                         停止
+
+说明:
+  - 会话独立，看不到当前会话的上下文，任务描述要自带目标/验收/可写范围。
+  - sessionID 从 JSON 事件流里取，落在 <状态目录>/<名字>.jsonl 第一行。
+  - 任务跑完进程会自己退出，`oc-bg ls` 会显示 done。
+EOF
+}
+
+case "${1:-}" in
+  ls)
+    printf '%-18s %-8s %-8s %s\n' NAME PID STATE SESSION
+    found=0
+    for f in "$DIR"/*.pid; do
+      [ -e "$f" ] || continue
+      found=1
+      n=$(basename "$f" .pid)
+      p=$(cat "$f" 2>/dev/null)
+      if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then s=running; else s=done; fi
+      sid=$(grep -o '"sessionID":"[^"]*"' "$DIR/$n.jsonl" 2>/dev/null | head -1 | cut -d'"' -f4)
+      printf '%-18s %-8s %-8s %s\n' "$n" "${p:-?}" "$s" "${sid:-?}"
+    done
+    [ "$found" = 1 ] || echo "（还没有会话）"
+    exit 0
+    ;;
+  log)
+    n="${2:?用法: oc-bg log <名字>}"
+    [ -f "$DIR/$n.jsonl" ] || { echo "没有 $n"; exit 1; }
+    tail -f "$DIR/$n.jsonl"
+    exit 0
+    ;;
+  stop)
+    n="${2:?用法: oc-bg stop <名字>}"
+    p=$(cat "$DIR/$n.pid" 2>/dev/null) || { echo "没有 $n"; exit 1; }
+    if kill -0 "$p" 2>/dev/null; then
+      kill -TERM "$p" 2>/dev/null && echo "已发 TERM: $n (pid $p)"
+    else
+      echo "$n 已结束"
+    fi
+    exit 0
+    ;;
+  ""|-h|--help|help)
+    usage; exit 0
+    ;;
+esac
+
+name="$1"; shift
+prompt="${1:-}"; shift || true
+if [ -z "$prompt" ] && [ ! -e "${DIR}/.prompt-$name" ]; then
+  echo "缺任务描述。用法: oc-bg <名字> \"<任务>\"" >&2
+  exit 2
+fi
+
+log="$DIR/$name.jsonl"
+pidf="$DIR/$name.pid"
+: > "$log"
+
+if [ -n "$prompt" ]; then
+  nohup opencode run "$prompt" --auto --format json --title "$name" "$@" > "$log" 2>&1 &
+else
+  nohup opencode run --auto --format json --title "$name" "$@" > "$log" 2>&1 &
+fi
+pid=$!
+echo "$pid" > "$pidf"
+
+sid=""
+i=0
+while [ $i -lt 120 ]; do
+  sid=$(grep -o '"sessionID":"[^"]*"' "$log" 2>/dev/null | head -1 | cut -d'"' -f4)
+  [ -n "$sid" ] && break
+  kill -0 "$pid" 2>/dev/null || break
+  i=$((i+1))
+  sleep 0.5
+done
+
+echo "name=$name"
+echo "pid=$pid"
+echo "session=${sid:-未取到（看 $log）}"
+echo "log=$log"
+echo "查看: oc-bg ls / oc-bg log $name / oc-bg stop $name"
