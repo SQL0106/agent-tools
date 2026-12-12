@@ -36,6 +36,25 @@ ok "sudo-run --check (rc=$rc)"
 bad_state=$(printf '%s\n' "$out" | sed -n 's/^SUDO_PASS *: *//p' | grep -vE '^(已设置（env）|未设置)$')
 [ -z "$bad_state" ] && ok "sudo-run 未打印口令值" || bad "sudo-run 输出含未预期值: $bad_state"
 
+# module-new：唯一来源 = ~/projects/lsp-module-template
+out=$(MODULE_NEW_TEMPLATE=/nonexistent "$BIN/module-new" "${TMPDIR:-/tmp}/mn-nope" --name X 2>&1); rc=$?
+[ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q 'gh repo clone SQL0106/lsp-module-template' \
+    && ok "module-new 缺模板 rc=2 + 克隆提示" || bad "module-new 缺模板 rc=$rc/提示缺失"
+if [ -d "$HOME/projects/lsp-module-template" ]; then
+    p=$(mktemp -d "${TMPDIR:-/tmp}/mn-smoke.XXXXXX") || p=""
+    if [ -n "$p" ] && "$BIN/module-new" "$p/gen" --name "Smoke Hook" --package com.smoke.hook >/dev/null 2>&1 \
+        && [ "$(tr -d '[:space:]' < "$p/gen/module/META-INF/xposed/java_init.list")" = "com.smoke.hook.HookEntry" ] \
+        && grep -q '^autoHotReload=true' "$p/gen/module/META-INF/xposed/module.prop" \
+        && grep -q 'OUT="smoke-hook-' "$p/gen/build.sh" \
+        && [ "$(ls "$p/gen/.github/workflows"/*.yml 2>/dev/null | wc -l)" -eq 3 ] \
+        && ! grep -rqF 'com.example.lspmodule' "$p/gen"; then
+        ok "module-new 生成骨架（模板在）"
+    else
+        bad "module-new 生成骨架（模板在）"
+    fi
+    [ -n "$p" ] && rm -rf "$p"
+fi
+
 # install.sh 备份冲突回归（假 HOME，不碰真实目录）
 if "$SRC/tests/install-backup.sh"; then
     ok "install.sh 备份冲突回归"
