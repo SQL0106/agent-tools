@@ -23,5 +23,5 @@
 - **解除**：①调用 `subagent`（调用即解除，子代理内部工具不受影响）；②超时；③kill switch；④**用户显式豁免短语**：`不用派子代理` / `你自己做` / `关掉守卫` / `解除守卫` / `guard off`（`options.exemptPatterns` 可改）。**普通用户消息（包括「继续」）不解除**——这正是要防的场景；合成消息不触发 `prompt` hook，也不会自解除。
 - **开关**：`opencode.json` 里 `options.enabled=false`（保存即 reload）；或 `touch ~/.config/opencode/subagent-guard.disabled`；或服务进程环境变量 `OPENCODE_SUBAGENT_GUARD=off`。
 - **日志**：`~/.local/share/opencode/log/subagent-guard.log`；`arm`/`prompt-keep-armed`/`block`/`disarm` 必记，`debug:true` 额外记每次 `execute.before`。
-- **限界**：只拦**模型工具调用**，TUI 直连的 shell 与人为操作不走此 hook；插件在失败消息之后才加载的旧事件不补 arm；`insufficient balance`/`余额不足`/`invalid api key`/`unauthorized` 故意不 arm（正确动作是停手报用户，不是再派子代理）。armed 期间模型只能用 text/`question`/`subagent`；要亲自做需发豁免短语或 kill switch。
+- **限界**：只拦**模型工具调用**，TUI 直连的 shell 与人为操作不走此 hook；插件在失败消息之后才加载的旧事件不补 arm；`insufficient balance`/`余额不足`/`invalid api key`/`unauthorized` **同样 arm**（余额/auth 不豁免，与 `AGENTS.md` 第 6 条一致：同账号且主代理仍能回话＝瞬时错误，重派/续跑子代理；只有跨 provider 或用户确认额度耗尽才停手报用户）。armed 期间模型只能用 text/`question`/`subagent`；要亲自做需发豁免短语或 kill switch。
 - **证据**：V2 `tool.hook("execute.before")` 内 `throw` 即拒绝工具调用，官方迁移文档的 guard 示例：<https://opencode.ai/docs/build/plugins/migrate-v1>；事件字段见 <https://opencode.ai/docs/openapi.json> 的 `session.synthetic` / `session.inbox.enqueued`。
