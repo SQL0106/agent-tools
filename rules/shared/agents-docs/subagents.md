@@ -14,6 +14,7 @@
 6. **并行度 3-4/波**（勿 9 个齐发）；中断先用 sessionID 续跑；续不上再 `git status` + 扫产出目录抢救。
 7. **子代理自控上下文**：prompt 固定注入——过程内容及时 `compress`，保持 **50-100k** 以内；任务粒度=单量表/单模块（天然防膨胀）。
 8. **prompt 注入目标项目关键坑**（如 psy-scales：`?v=` 资源 immutable 需硬刷、id 含点用 `getElementById`、禁 `rm -rf`/`pkill -f`）。
+8b. **远程主机只写别名**（别名/IP 在机器级 `~/agents-docs/hosts.md`），prompt 里不写 IP/用户名；明令禁止裸 `ssh`，统一 `wsh`/`rsh`/`sess`。**禁止 `--direct`**（默认已被 `wsh` 拒绝；仅测试 wsh 本身时 `WSH_ALLOW_DIRECT=1`），**禁止 `--direct -f`**。子代理的 handoff 也不许留旧全地址。
 9. **重要文件绝对禁写 /tmp**（用户 2026-10-01：「以后所有重要文件，不准写tmp，tmp禁止写入」）：系统重启或清理会把 /tmp 清空。中间产物一律写**仓库内专属路径**（`.agent/ns/<slug>.md`、`.agent/snips/<slug>.snippet.js`）并随任务 commit。
 10. **找不到资料立即终止上报**（用户 2026-10-01）：若给定来源或权威来源找不到，**立即停止并回报**（附已试来源清单），禁止漫无目的翻网页；由用户提供资料链接后再继续。
 
