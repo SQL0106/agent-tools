@@ -90,17 +90,18 @@ test("S1 error result arms; shell/read/execute/edit blocked", () => {
   assert.match(blocked.message, /state=error/)
   assert.match(blocked.message, /failure #1/i)
   assert.match(blocked.message, /Free usage limit reached/)
-  assert.match(blocked.message, /fix prompt/)
+  assert.match(blocked.message, /fix the prompt/)
   assert.match(blocked.message, /parallelism/)
   assert.match(blocked.message, /completed\/idle\/output/)
   assert.ok(!CJK.test(blocked.message), "block message must contain no CJK")
   assert.match(blocked.message, /same provider\+account/)
   assert.match(blocked.message, /retry the SAME session\/model in place/)
-  assert.match(blocked.message, /Do not switch provider\/model/i)
+  assert.match(blocked.message, /switch provider\/model only for a cross-provider setup/i)
+  assert.match(blocked.message, /Never lower parallelism or take over/)
   assert.match(blocked.message, /429/)
   assert.match(blocked.message, /handoff/)
   assert.match(blocked.message, /New package: new subagent without a sessionID/)
-  assert.match(blocked.message, /sessionID only continues that package/)
+  assert.match(blocked.message, /sessionID only continues the same package/)
   assert.ok(blocked.message.length < 950, `block message too long: ${blocked.message.length}`)
   for (const phrase of FORBIDDEN_GUIDANCE) {
     assert.ok(!blocked.message.includes(phrase), `block message must not contain: ${phrase}`)
@@ -225,7 +226,7 @@ test("cancelled arms only when explicitly configured", () => {
   assert.match(guard.checkTool({ tool: "shell", sessionID: SESSION }).message, /state=cancelled/)
 })
 
-test("balance/auth failures also arm (same-account retry, do not switch provider)", () => {
+test("balance/auth failures also arm (same-account retry, switch only for cross-provider)", () => {
   const { guard } = make()
   assert.equal(
     guard.onSynthetic(synthetic("error", "insufficient balance: please recharge")),
@@ -236,8 +237,9 @@ test("balance/auth failures also arm (same-account retry, do not switch provider
   assert.match(blocked.message, /insufficient balance/)
   assert.match(blocked.message, /same provider\+account/)
   assert.match(blocked.message, /retry the SAME session\/model in place/)
-  assert.match(blocked.message, /Do not switch provider\/model/i)
-  assert.match(blocked.message, /never kill running subagents/)
+  assert.match(blocked.message, /switch provider\/model only for a cross-provider setup/i)
+  assert.match(blocked.message, /Never lower parallelism or take over/)
+  assert.match(blocked.message, /never kill a running subagent/)
   assert.match(blocked.message, /handoff/)
   assert.match(blocked.message, /New package: new subagent without a sessionID/)
   assert.ok(!CJK.test(blocked.message))

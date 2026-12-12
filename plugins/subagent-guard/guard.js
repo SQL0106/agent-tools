@@ -255,11 +255,11 @@ export function createGuard(options = {}) {
   // same session/model in place. Switching provider/model is only correct for
   // a cross-provider setup, a daily limit, or a user-confirmed exhausted quota.
   const CORRECT_NEXT_STEP =
-    "Next: same provider+account, parent answering = transient; retry the SAME session/model in place. " +
-    "Do not switch provider/model, lower parallelism, or take over (only for cross-provider, daily limit, or user-confirmed empty quota). " +
-    "429: back off, cut only NEW dispatches; never kill running subagents — to stop one, ask for a handoff, then start a new subagent. " +
-    "Misread instruction: fix prompt; tool/env error: change method. " +
-    "New package: new subagent without a sessionID; a sessionID only continues that package.";
+    "Next step by cause: same provider+account and the parent still answers = transient, so retry the SAME session/model in place; " +
+    "switch provider/model only for a cross-provider setup, a daily limit, or a user-confirmed empty quota. Never lower parallelism or take over. " +
+    "429: back off and reduce NEW dispatches only; never kill a running subagent — ask it for a handoff, then start a new subagent. " +
+    "Misread instruction: fix the prompt. Tool/env error: change method. " +
+    "New package: new subagent without a sessionID; a sessionID only continues the same package.";
 
   const RELEASE_CONDITION =
     "Unlock only on one successful subagent result (completed/idle/output); another failure increments; ordinary messages incl. \"continue\" don't unlock.";

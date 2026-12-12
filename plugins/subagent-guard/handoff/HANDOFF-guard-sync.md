@@ -30,10 +30,14 @@ Package: guard-sync (new session, no reused sessionID)
   so no count update was needed. `tests/smoke.sh` untouched.
 
 ## Prompt rewrite (guard.js / index.js / integration.js)
+Revision: the first English draft used `Do not switch provider/model, lower parallelism, or
+take over (only for cross-provider, ...)`, whose parenthetical could be read as allowing a
+takeover on cross-provider. Reworded so the provider-switch scope is one explicit clause and
+`Never lower parallelism or take over` is a separate sentence.
 English-only static strings; dynamic child description/reason untouched. Policy preserved:
-- balance/quota → same provider+account; parent still answering = transient; retry the SAME
-  session/model in place; do not switch provider/model, lower parallelism, or take over;
-  switch only for cross-provider, a daily limit, or a user-confirmed empty quota.
+- balance/quota → same provider+account and parent still answering = transient; retry the
+  SAME session/model in place; switch provider/model **only** for a cross-provider setup, a
+  daily limit, or a user-confirmed empty quota. Never lower parallelism or take over.
 - 429 → back off, cut only NEW dispatches, never kill running subagents; to stop one, ask for
   a handoff then start a new subagent.
 - misread instruction → fix prompt; tool/env error → change method.
@@ -47,11 +51,12 @@ English-only static strings; dynamic child description/reason untouched. Policy 
 | | chars | UTF-8 bytes | CJK |
 |---|---|---|---|
 | before | 586 | 1254 | yes |
-| after | 896 | 898 | no |
+| after | 937 | 939 | no |
 
 Characters rise because English needs more glyphs; bytes drop 28% and the message is no
-longer CJK. Without the child suffix the block message is 877 chars / 879 bytes.
-System reminder: 542 chars / 1160 bytes → 915 chars / 917 bytes (no CJK).
+longer CJK. With the S1 reason `Free usage limit reached` (child `ses_child`) the after block
+is 941 chars / 943 bytes; without the child suffix 931 chars / 933 bytes.
+System reminder: 542 chars / 1160 bytes → 971 chars / 973 bytes (no CJK).
 
 ## Test / install output
 ```
@@ -71,7 +76,8 @@ shell after exemption: allow
 INTEGRATION OK
 ```
 New assertions: block message has no CJK, contains same provider+account / retry the SAME
-session/model in place / do not switch provider / 429 + handoff / new package without a
+session/model in place / switch provider+model only for cross-provider / never lower
+parallelism or take over / 429 + handoff / new package without a
 sessionID, and is < 950 chars.
 
 ```
