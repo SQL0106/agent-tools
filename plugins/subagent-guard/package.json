@@ -1,0 +1,16 @@
+{
+  "name": "opencode-subagent-guard",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.js"
+  },
+  "scripts": {
+    "test": "node selftest.js"
+  },
+  "files": [
+    "index.js",
+    "guard.js"
+  ]
+}

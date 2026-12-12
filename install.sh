@@ -1,6 +1,6 @@
 #!/bin/sh
 # agent-tools install.sh — 把本仓 bin/* 以符号链接装进 ~/.local/bin，
-# 并按需安装技能目录、共享规则层与常驻 ssh-agent。
+# 并按需安装技能目录、opencode 插件、共享规则层与常驻 ssh-agent。
 #
 #   ./install.sh               # 装全部工具（symlink；同名旧文件先备份）
 #   ./install.sh --dry-run     # 只打印将做什么，不改动
@@ -8,12 +8,14 @@
 #   ./install.sh --agent       # 额外装 systemd user unit ssh-agent.service
 #   ./install.sh --timers      # 额外装并启用 systemd user timer net-verify.timer
 #   ./install.sh --rules       # 只装共享规则层 symlink 到 ~/.config/opencode/
+#   （插件 plugins/* 随普通安装装到 ~/.config/opencode/plugins/*）
 #   ./install.sh --rules --check    # 只检查共享规则 symlink 是否一致
 #   ./install.sh --rules --dry-run  # 只预览共享规则安装
 #
 # 环境变量：
-#   AGENT_TOOLS_BIN   安装目录（默认 ~/.local/bin；旧名 SSHKIT_BIN 兼容）
-#   AGENT_TOOLS_SKILL 技能目录（默认 ~/.config/opencode/skills/session-search）
+#   AGENT_TOOLS_BIN    安装目录（默认 ~/.local/bin；旧名 SSHKIT_BIN 兼容）
+#   AGENT_TOOLS_SKILL  技能目录（默认 ~/.config/opencode/skills/session-search）
+#   AGENT_TOOLS_PLUGIN 插件目录（默认 ~/.config/opencode/plugins）
 #
 # 幂等：本仓 symlink 不重复处理；旧文件/普通文件备份到
 #   <安装目录>/.bak-agent-tools-<YYYYMMDD>/；规则层备份到
@@ -25,11 +27,14 @@ SRC=$(cd "$(dirname "$0")" && pwd)
 DEST=${AGENT_TOOLS_BIN:-${SSHKIT_BIN:-$HOME/.local/bin}}
 SKILL_SRC=$SRC/skills/session-search
 SKILL_DEST=${AGENT_TOOLS_SKILL:-$HOME/.config/opencode/skills/session-search}
+PLUGIN_SRC=$SRC/plugins
+PLUGIN_DEST=${AGENT_TOOLS_PLUGIN:-$HOME/.config/opencode/plugins}
 STAMP=$(date +%Y%m%d)
 BAK=$DEST/.bak-agent-tools-$STAMP
 RULES_SRC=$SRC/rules/shared
 RULES_DEST=$HOME/.config/opencode
 RULES_BAK=$RULES_DEST/.bak-rules-$STAMP
+PLUGIN_BAK=$PLUGIN_DEST/.bak-agent-tools-$STAMP
 # 共享规则清单（11 个）：新增共享文件必须同时进 rules/shared/ 与本清单。
 # 本机层 ~/AGENTS.md 与 ~/agents-docs/ 永不在此列。
 RULES_LIST="AGENTS.md agents-docs/android-module.md agents-docs/context-memory.md agents-docs/dsh.md agents-docs/general.md agents-docs/gh.md agents-docs/opencode.md agents-docs/security.md agents-docs/ssh-tools.md agents-docs/subagents.md agents-docs/web.md"
@@ -46,7 +51,7 @@ for a in "$@"; do
         --agent) AGENT=1 ;;
         --timers) TIMERS=1 ;;
         --rules) RULES=1 ;;
-        -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
         *) echo "未知参数: $a（试试 --help）" >&2; exit 2 ;;
     esac
 done
@@ -175,6 +180,17 @@ else
         say "技能: $SKILL_DEST"
         link_one "$SKILL_SRC" "$SKILL_DEST" "session-search (skill)" \
             "$HOME/.config/opencode/skills/.bak-agent-tools-$STAMP"
+    fi
+
+    if [ -d "$PLUGIN_SRC" ]; then
+        say ""
+        say "插件: $PLUGIN_DEST"
+        for d in "$PLUGIN_SRC"/*; do
+            [ -d "$d" ] || continue
+            n=${d##*/}
+            case $n in .bak-*|__pycache__|node_modules) continue ;; esac
+            link_one "$d" "$PLUGIN_DEST/$n" "$n (plugin)" "$PLUGIN_BAK"
+        done
     fi
 fi
 
