@@ -20,6 +20,7 @@
 | `mcpctl` | 开关 Claude Code 用户级 MCP（active ↔ parked） | `mcpctl --help` |
 | `oc-update` | 更新 opencode 本体与插件（识别 npm 全局 / 独立二进制两种形态） | `oc-update --help` |
 | `oc-pair` | 为 opencode 服务生成本机/局域网/公网 IPv6 配对链接 | `oc-pair --help` |
+| `net-verify` | 本机网络配置自检（TUN/mihomo 选择器/DNS/镜像 HTTP），`--quiet` 可接 timer | [docs/net-verify.md](docs/net-verify.md) |
 
 `androidctl` / `apkcap` / `capdb` 是独立仓库，不在本仓。第三方工具（pnpm/uv/nmap 等）也不收。
 
@@ -46,7 +47,7 @@ cd ~/agent-tools
 验证：
 
 ```sh
-for t in rsh rshc wsh sess ssh-unlock sudo-run session-search och mcpctl oc-update oc-pair; do
+for t in rsh rshc wsh sess ssh-unlock sudo-run session-search och mcpctl oc-update oc-pair net-verify; do
     command -v "$t" && readlink "$HOME/.local/bin/$t"
 done
 ```

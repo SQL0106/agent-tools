@@ -1,0 +1,12 @@
+[Unit]
+Description=net-verify 定时自检（开机后 2 分钟 + 每天一次）
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=24h
+AccuracySec=1min
+Persistent=true
+Unit=net-verify.service
+
+[Install]
+WantedBy=timers.target

@@ -6,6 +6,7 @@
 #   ./install.sh --dry-run     # 只打印将做什么，不改动
 #   ./install.sh --check       # 只检查是否已一致，不改动（一致 exit 0）
 #   ./install.sh --agent       # 额外装 systemd user unit ssh-agent.service
+#   ./install.sh --timers      # 额外装并启用 systemd user timer net-verify.timer
 #   ./install.sh --rules       # 只装共享规则层 symlink 到 ~/.config/opencode/
 #   ./install.sh --rules --check    # 只检查共享规则 symlink 是否一致
 #   ./install.sh --rules --dry-run  # 只预览共享规则安装
@@ -36,14 +37,16 @@ RULES_LIST="AGENTS.md agents-docs/android-module.md agents-docs/context-memory.m
 DRY=0
 CHECK=0
 AGENT=0
+TIMERS=0
 RULES=0
 for a in "$@"; do
     case $a in
         --dry-run) DRY=1 ;;
         --check) CHECK=1 ;;
         --agent) AGENT=1 ;;
+        --timers) TIMERS=1 ;;
         --rules) RULES=1 ;;
-        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
         *) echo "未知参数: $a（试试 --help）" >&2; exit 2 ;;
     esac
 done
@@ -215,6 +218,21 @@ if [ "$AGENT" = 1 ]; then
     say "  export SSH_ASKPASS=\"\$HOME/.ssh/askpass.sh\""
     say "  export SSH_ASKPASS_REQUIRE=force"
     say "  ssh-unlock"
+fi
+
+if [ "$TIMERS" = 1 ]; then
+    if ! command -v systemctl >/dev/null 2>&1; then
+        say "跳过 --timers：没有 systemd" >&2
+        exit 0
+    fi
+    mkdir -p "$HOME/.config/systemd/user"
+    install -m 0644 "$SRC/systemd/net-verify.service" "$HOME/.config/systemd/user/net-verify.service"
+    install -m 0644 "$SRC/systemd/net-verify.timer" "$HOME/.config/systemd/user/net-verify.timer"
+    systemctl --user daemon-reload
+    systemctl --user enable --now net-verify.timer
+    say "已启用 net-verify.timer（开机后 2min + 每天一次；失败写 journal -t net-verify）"
+    say "  查看: systemctl --user list-timers net-verify.timer"
+    say "  日志: journalctl --user -t net-verify -n 20"
 fi
 
 cat <<'EOF'

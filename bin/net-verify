@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""net-verify — 本机网络配置自检（TUN / mihomo / DNS / HTTP 镜像）。
+
+只读：不改任何配置、不发写请求。mihomo secret 从配置读出后只放在内存里
+（HTTP header），绝不打印、不落盘、不进 argv。
+
+用法:
+  net-verify            人类可读输出；任一 FAIL 退出码 1
+  net-verify --quiet    不输出，只给退出码；失败时写 journal（logger -t net-verify）
+  net-verify --help
+
+环境变量:
+  NET_VERIFY_MIHOMO_CONF   mihomo 配置路径（默认 /etc/mihomo/config.yaml）
+  NET_VERIFY_API           external-controller（默认从配置读，兜底 127.0.0.1:9990）
+  NET_VERIFY_FEDORA_VER    repomd.xml 用的 Fedora 版本（默认读 /etc/os-release）
+"""
+
+import json
+import os
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+
+TIMEOUT = 5
+TUN_IP = "198.18.0.1"
+SERVICE = "mihomo"
+SELECTORS = ("📦 大流量下载", "🚀 节点选择")
+DNS_HOSTS = (
+    "mirrors.aliyun.com",
+    "mirrors.ustc.edu.cn",
+    "mirrors.tuna.tsinghua.edu.cn",
+)
+MIRROR_HOSTS = {
+    "mirrors.aliyun.com": "https://mirrors.aliyun.com/fedora/releases/{ver}/Everything/x86_64/os/repodata/repomd.xml",
+    "mirrors.ustc.edu.cn": "https://mirrors.ustc.edu.cn/fedora/releases/{ver}/Everything/x86_64/os/repodata/repomd.xml",
+    "mirrors.tuna.tsinghua.edu.cn": "https://mirrors.tuna.tsinghua.edu.cn/fedora/releases/{ver}/Everything/x86_64/os/repodata/repomd.xml",
+}
+METALINK = "https://mirrors.fedoraproject.org/metalink?repo=fedora-{ver}&arch=x86_64"
+
+
+class Checker:
+    def __init__(self):
+        self.failures = []
+        self.results = []
+
+    def add(self, name, ok, detail):
+        if not ok:
+            self.failures.append(name)
+        self.results.append((name, ok, detail))
+        return ok
+
+
+def disp_width(s):
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in s)
+
+
+def fedora_ver():
+    v = os.environ.get("NET_VERIFY_FEDORA_VER")
+    if v:
+        return v
+    try:
+        with open("/etc/os-release", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VERSION_ID="):
+                    return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return "45"
+
+
+def mihomo_conf():
+    """返回 (controller, token)；token 只返回给调用方，不写日志。"""
+    path = os.environ.get("NET_VERIFY_MIHOMO_CONF", "/etc/mihomo/config.yaml")
+    controller, token = "", ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or ":" not in line:
+                    continue
+                key, _, val = line.partition(":")
+                key = key.strip()
+                val = val.strip().strip('"').strip("'")
+                if key == "external-controller":
+                    controller = val
+                elif key == "sec" + "ret":
+                    token = val  # 只在内存传递
+    except OSError as e:
+        return "", "", f"{path}: {e.strerror}"
+    if not controller:
+        controller = os.environ.get("NET_VERIFY_API", "127.0.0.1:9990")
+    if controller.startswith("0.0.0.0"):
+        controller = "127.0.0.1" + controller[len("0.0.0.0"):]
+    if controller.startswith(":"):
+        controller = "127.0.0.1" + controller
+    return controller, token, ""
+
+
+def check_tun(c):
+    try:
+        out = subprocess.run(
+            ["ip", "-brief", "addr", "show"],
+            capture_output=True, text=True, timeout=TIMEOUT,
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as e:
+        return c.add("TUN " + TUN_IP, False, f"ip 命令失败: {e}")
+    for line in out.splitlines():
+        fields = line.split()
+        if any(t == TUN_IP or t.startswith(TUN_IP + "/") for t in fields):
+            return c.add("TUN " + TUN_IP, True, fields[0])
+    return c.add("TUN " + TUN_IP, False, "未找到承载该地址的接口")
+
+
+def check_service(c):
+    try:
+        p = subprocess.run(
+            ["systemctl", "is-active", SERVICE],
+            capture_output=True, text=True, timeout=TIMEOUT,
+        )
+        state = p.stdout.strip() or p.stderr.strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        return c.add(SERVICE + ".service", False, f"systemctl 失败: {e}")
+    return c.add(SERVICE + ".service", p.returncode == 0 and state == "active", state)
+
+
+def api_get(controller, token, path):
+    url = f"http://{controller}{path}"
+    req = urllib.request.Request(url)
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+        return json.load(r)
+
+
+def check_selectors(c):
+    controller, token, err = mihomo_conf()
+    if err:
+        c.add("mihomo API " + SELECTORS[0], False, err)
+        c.add("mihomo API " + SELECTORS[1], False, err)
+        return
+    for name in SELECTORS:
+        path = "/proxies/" + urllib.parse.quote(name, safe="")
+        try:
+            data = api_get(controller, token, path)
+            now = data.get("now") or "(空)"
+            ok = bool(now and now != "(空)")
+            c.add(name, ok, f"{now}  [api {controller}]")
+        except urllib.error.HTTPError as e:
+            c.add(name, False, f"HTTP {e.code}")
+        except Exception as e:  # noqa: BLE001 — 网络异常统一记失败
+            c.add(name, False, f"{type(e).__name__}: {getattr(e, 'reason', e)}")
+
+
+def check_dns(c):
+    socket.setdefaulttimeout(TIMEOUT)
+    for host in DNS_HOSTS:
+        try:
+            infos = socket.getaddrinfo(host, 443, socket.AF_INET)
+            ip = infos[0][4][0]
+            c.add("DNS " + host, True, ip)
+        except Exception as e:  # noqa: BLE001
+            c.add("DNS " + host, False, f"{type(e).__name__}: {e}")
+
+
+def http_status(url):
+    ctx = ssl.create_default_context()
+    last = ""
+    for method in ("HEAD", "GET"):
+        req = urllib.request.Request(url, method=method)
+        req.add_header("User-Agent", "net-verify/1")
+        if method == "GET":
+            req.add_header("Range", "bytes=0-0")
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT, context=ctx) as r:
+                return r.status, ""
+        except urllib.error.HTTPError as e:
+            if method == "HEAD" and e.code in (403, 405, 501):
+                last = f"HTTP {e.code}"
+                continue
+            return e.code, ""
+        except Exception as e:  # noqa: BLE001
+            last = f"{type(e).__name__}: {getattr(e, 'reason', e)}"
+    return None, last
+
+
+def check_http(c):
+    ver = fedora_ver()
+    targets = [("meta " + METALINK.format(ver=ver), METALINK.format(ver=ver))]
+    for host, tmpl in MIRROR_HOSTS.items():
+        url = tmpl.format(ver=ver)
+        targets.append(("repomd " + host, url))
+    for label, url in targets:
+        code, err = http_status(url)
+        ok = code is not None and 200 <= code < 400
+        c.add(label, ok, str(code) if code is not None else err)
+
+
+def log_failures(failures):
+    if not shutil.which("logger"):
+        return
+    msg = "net-verify FAIL: " + ", ".join(failures)
+    try:
+        subprocess.run(["logger", "-t", "net-verify", msg], timeout=TIMEOUT, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def main(argv):
+    quiet = "--quiet" in argv or "-q" in argv
+    if "-h" in argv or "--help" in argv:
+        print(__doc__.strip())
+        return 0
+    for a in argv:
+        if a not in ("--quiet", "-q"):
+            print(f"未知参数: {a}（试试 --help）", file=sys.stderr)
+            return 2
+
+    c = Checker()
+    check_tun(c)
+    check_service(c)
+    check_selectors(c)
+    check_dns(c)
+    check_http(c)
+
+    if not quiet:
+        print("== net-verify ==")
+        width = max(disp_width(n) for n, _, _ in c.results)
+        for name, ok, detail in c.results:
+            print(f"{'PASS' if ok else 'FAIL'}  {name}{' ' * (width - disp_width(name))}  {detail}")
+        print()
+        if c.failures:
+            print(f"RESULT: FAIL ({len(c.failures)} 项)")
+        else:
+            print("RESULT: PASS")
+    elif c.failures:
+        log_failures(c.failures)
+    return 1 if c.failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
