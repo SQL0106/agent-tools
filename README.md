@@ -1,60 +1,60 @@
 # agent-tools
 
-自写 agent 工具的单一仓库：远程执行、会话查询、特权调用、opencode/Claude 维护脚本。
-全部是单文件 CLI（POSIX sh / bash / Python 3 标准库），没有第三方依赖。
+Single repository for self-written agent tools: remote execution, session search, privileged calls, and opencode/Claude maintenance scripts.
+Everything is a single-file CLI (POSIX sh / bash / Python 3 standard library) with no third-party dependencies.
 
-> 原 `sshkit`（SSH 部分完整保留，细节见 [`docs/ssh.md`](docs/ssh.md)）。
+> Formerly `sshkit` (the SSH part is fully preserved; details in [`docs/ssh.md`](docs/ssh.md)).
 
-## 工具一览
+## Tool overview
 
-| 工具 | 做什么 | 细节 |
+| Tool | What it does | Details |
 |---|---|---|
-| `rsh` | Linux/Android 目标单条命令直通（base64 传输、强制 bash、agent 自愈、容器直连） | [docs/ssh.md](docs/ssh.md#rsh) |
-| `rshc` | `rsh -C` 的薄包装：显式进 droidspaces 容器 | [docs/ssh.md](docs/ssh.md#droidspaces-容器直连) |
-| `wsh` | Windows 目标（pwsh 7 / 5.1 / cmd 自动识别，退出码透传，默认走 sess） | [docs/ssh.md](docs/ssh.md#wsh) |
-| `sess` | 每 host 一个常驻远端会话，保留 `cd`/env，单条 ~45ms | [docs/ssh.md](docs/ssh.md#sess) |
-| `ssh-unlock` | 幂等解锁常驻 ssh-agent（口令只经环境变量） | [docs/ssh.md](docs/ssh.md#ssh-unlock) |
-| `sudo-run` | 需要特权的命令统一入口；口令只经 stdin，rc 判定 | [docs/sudo-run.md](docs/sudo-run.md) |
-| `session-search` | 只读检索本机 opencode 会话（list/search/show/tree，`--json`） | [docs/session-search.md](docs/session-search.md) |
-| `och` | 旧版 opencode(v1) 会话查询脚本（新库请用 `session-search`） | — |
-| `mcpctl` | 开关 Claude Code 用户级 MCP（active ↔ parked） | `mcpctl --help` |
-| `oc-update` | 更新 opencode 本体与插件（识别 npm 全局 / 独立二进制两种形态） | `oc-update --help` |
-| `oc-pair` | 为 opencode 服务生成本机/局域网/公网 IPv6 配对链接 | `oc-pair --help` |
-| `net-verify` | 本机网络配置自检（TUN/mihomo 选择器/DNS/镜像 HTTP），`--quiet` 可接 timer | [docs/net-verify.md](docs/net-verify.md) |
+| `rsh` | Single-command pass-through to Linux/Android targets (base64 transport, forced bash, agent self-healing, container access) | [docs/ssh.md](docs/ssh.md#rsh) |
+| `rshc` | Thin wrapper around `rsh -C`: legacy/compat path into a droidspaces container | [docs/ssh.md](docs/ssh.md#droidspaces-container-direct-access) |
+| `wsh` | Windows targets (auto-detects pwsh 7 / 5.1 / cmd, propagates exit codes, uses sess by default) | [docs/ssh.md](docs/ssh.md#wsh) |
+| `sess` | One persistent remote session per host, keeps `cd`/env, ~45 ms per command | [docs/ssh.md](docs/ssh.md#sess) |
+| `ssh-unlock` | Idempotently unlocks the persistent ssh-agent (passphrase only via environment) | [docs/ssh.md](docs/ssh.md#ssh-unlock) |
+| `sudo-run` | Single entry point for privileged commands; passphrase only via stdin, rc-based verification | [docs/sudo-run.md](docs/sudo-run.md) |
+| `session-search` | Read-only search of local opencode sessions (list/search/show/tree, `--json`) | [docs/session-search.md](docs/session-search.md) |
+| `och` | Legacy opencode (v1) session query script (use `session-search` for new databases) | — |
+| `mcpctl` | Enable/disable Claude Code user-level MCP servers (active ↔ parked) | `mcpctl --help` |
+| `oc-update` | Update opencode itself and its plugins (handles both npm global and standalone binary installs) | `oc-update --help` |
+| `oc-pair` | Generate local / LAN / public IPv6 pairing links for the opencode server | `oc-pair --help` |
+| `net-verify` | Local network configuration self-check (TUN/mihomo selector/DNS/mirror HTTP); `--quiet` works with a timer | [docs/net-verify.md](docs/net-verify.md) |
 
-`androidctl` / `apkcap` / `capdb` 是独立仓库，不在本仓。第三方工具（pnpm/uv/nmap 等）也不收。
+`androidctl` / `apkcap` / `capdb` live in separate repositories and are not part of this one. Third-party tools (pnpm/uv/nmap etc.) are not vendored either.
 
 ## MCP server
 
-`mcp/<name>/server.py` 存放 MCP server（纯 Python 3 标准库、stdio JSON-RPC）；**不进 `~/.local/bin`**，也不由 `install.sh` 安装，客户端配置里直接写 `python3 <repo>/mcp/<name>/server.py`。
+`mcp/<name>/server.py` holds MCP servers (pure Python 3 standard library, stdio JSON-RPC); they do **not** go into `~/.local/bin` and are not installed by `install.sh` — point the client config directly at `python3 <repo>/mcp/<name>/server.py`.
 
-| server | 工具 | 依赖 |
+| server | Tools | Dependencies |
 |---|---|---|
-| `mcp/sdcard` | `sdcard_info`、`sdcard_scan`、`sdcard_put`、`sdcard_rm` | `bin/sdcard-scan`、`bin/sdcard-put`、`bin/sdcard-rm` |
+| `mcp/sdcard` | `sdcard_info`, `sdcard_scan`, `sdcard_put`, `sdcard_rm` | `bin/sdcard-scan`, `bin/sdcard-put`, `bin/sdcard-rm` |
 
-注册（三端各一行，路径按本机）：opencode 在 `~/.config/opencode/opencode.json` 写 `mcp.sdcard`；Claude Code 用 `claude mcp add --scope user sdcard -- python3 <server.py>`（落在 `~/.claude.json`）；DSH 在 `~/.dsh/profiles/web/cordis.patch.yml` 写 `mcp-sdcard`。
+Registration (one line per machine; paths are local): opencode writes `mcp.sdcard` in `~/.config/opencode/opencode.json`; Claude Code uses `claude mcp add --scope user sdcard -- python3 <server.py>` (stored in `~/.claude.json`); DSH writes `mcp-sdcard` in `~/.dsh/profiles/web/cordis.patch.yml`.
 
-## 安装
+## Installation
 
 ```sh
 git clone https://github.com/SQL0106/agent-tools.git ~/agent-tools
 cd ~/agent-tools
-./install.sh            # bin/* 以 symlink 装到 ~/.local/bin
-./install.sh --agent    # 额外装并启用 systemd user unit ssh-agent.service
+./install.sh            # install bin/* as symlinks into ~/.local/bin
+./install.sh --agent    # additionally install and enable the systemd user unit ssh-agent.service
 ```
 
-- 安装方式是**符号链接**：`~/.local/bin/<tool> -> <repo>/bin/<tool>`。改工具就在本仓改，改完立即生效。
-- 同名旧文件（普通文件或指向别处的链接）先移到 `~/.local/bin/.bak-agent-tools-<YYYYMMDD>/`，再建链接。
-- `skills/session-search` 同样以 symlink 装到 `~/.config/opencode/skills/session-search`（旧的同名目录会备份到 `~/.config/opencode/skills/.bak-agent-tools-<YYYYMMDD>/`）。
-- 幂等：重复跑只报告「一致」，不动任何文件。
-- `rules/shared/` 是**共享规则层**（`AGENTS.md` + 9 个 `agents-docs/*.md`），用 `./install.sh --rules` 装成 `~/.config/opencode/` 下的 symlink。同步 = `git pull` + `--rules --check`；本机层（`~/AGENTS.md`、`~/agents-docs/`）永不由它触碰。
+- Installation uses **symlinks**: `~/.local/bin/<tool> -> <repo>/bin/<tool>`. Edit tools in this repo and changes take effect immediately.
+- Pre-existing files with the same name (regular files or links pointing elsewhere) are first moved to `~/.local/bin/.bak-agent-tools-<YYYYMMDD>/`, then the link is created.
+- `skills/session-search` is likewise symlinked to `~/.config/opencode/skills/session-search` (an old directory of the same name is backed up to `~/.config/opencode/skills/.bak-agent-tools-<YYYYMMDD>/`).
+- Idempotent: re-running only reports "consistent" and touches no files.
+- `rules/shared/` is the **shared rules layer** (`AGENTS.md` + 9 `agents-docs/*.md` files), installed by `./install.sh --rules` as symlinks under `~/.config/opencode/`. Syncing = `git pull` + `--rules --check`; the machine-local layer (`~/AGENTS.md`, `~/agents-docs/`) is never touched by it.
 
 ```sh
-./install.sh --dry-run   # 只打印将做什么
-./install.sh --check     # 只检查是否一致（一致 exit 0，有漂移 exit 1）
+./install.sh --dry-run   # print what would be done only
+./install.sh --check     # check consistency only (exit 0 if consistent, exit 1 on drift)
 ```
 
-验证：
+Verification:
 
 ```sh
 for t in rsh rshc wsh sess ssh-unlock sudo-run session-search och mcpctl oc-update oc-pair net-verify; do
@@ -62,29 +62,29 @@ for t in rsh rshc wsh sess ssh-unlock sudo-run session-search och mcpctl oc-upda
 done
 ```
 
-装到别的 Linux 主机/容器：clone 后跑 `./install.sh`，确保 `~/.local/bin` 在 `PATH` 里。
+Installing on another Linux host/container: clone, run `./install.sh`, and make sure `~/.local/bin` is on `PATH`.
 
-## SSH 部分（速览）
+## SSH part (quick overview)
 
-目标选择只有三条硬规则：
+Target selection follows three hard rules:
 
-| 场景 | 用什么 |
+| Scenario | Use |
 |---|---|
-| Linux / Android | `rsh host '<cmd>'`；要保留状态或连续多条 → `rsh --sess host '<cmd>'` |
-| Windows | `wsh host '<pwsh>'`（默认 sess；`--direct` 才一次性 ssh） |
-| 进 droidspaces 容器 | 容器有 sshd → 直连它的别名；没有 → `rshc host '<cmd>'` |
+| Linux / Android | `rsh host '<cmd>'`; to keep state or run several commands in a row → `rsh --sess host '<cmd>'` |
+| Windows | `wsh host '<pwsh>'` (sess by default; only `--direct` uses one-shot ssh) |
+| Entering a droidspaces container | Container runs sshd → connect to its dedicated alias; otherwise → `rshc host '<cmd>'` (legacy/compat wrapper) |
 
-- 命令本地 base64、远端解码，引号/换行/中文零转义；远端自动落 `bash --noprofile --norc`。
-- 涉及 `git`/`ssh`/`scp`/`rsync` 时自动检查并自愈远端 ssh-agent；本地 agent 由 `ssh-unlock` 幂等解锁。
-- sess 变慢几乎只有一种原因：keeper 陈旧 → `sess stop <host>` 重建，**不要退回裸 ssh**。
-- Windows 端禁止「写 .ps1 再 `powershell -File`」（会弹窗），用 `wsh -f host -` 或 `-f host ./x.ps1`。
+- The command is base64-encoded locally and decoded remotely, so quotes/newlines/CJK need zero escaping; the remote side always lands in `bash --noprofile --norc`.
+- Commands involving `git`/`ssh`/`scp`/`rsync` automatically check and heal the remote ssh-agent; the local agent is idempotently unlocked by `ssh-unlock`.
+- There is essentially one reason sess gets slow: a stale keeper → rebuild with `sess stop <host>`; **do not fall back to bare ssh**.
+- On Windows, never "write a .ps1 then run `powershell -File`" (it pops up a window); use `wsh -f host -` or `-f host ./x.ps1`.
 
-完整参数、容器映射、性能数字、已知限制、故障排查：**[docs/ssh.md](docs/ssh.md)**。
+Full options, container mapping, performance numbers, known limitations, troubleshooting: **[docs/ssh.md](docs/ssh.md)**.
 
-## 开发约定
+## Development conventions
 
-见 [AGENTS.md](AGENTS.md)。要点：在本仓改工具（不直接改 `~/.local/bin`）、`install.sh` 装 symlink、文档与示例保持脱敏（不写真实主机名/IP/用户名/口令）。
+See [AGENTS.md](AGENTS.md). Key points: edit tools in this repo (never `~/.local/bin` directly), `install.sh` installs symlinks, and docs/examples stay sanitized (no real hostnames/IPs/usernames/passphrases).
 
-## 许可
+## License
 
-个人工具，WTFPL。
+Personal tools, WTFPL.
