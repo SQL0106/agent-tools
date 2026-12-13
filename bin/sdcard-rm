@@ -1,12 +1,13 @@
 #!/bin/bash
-# 删除 /sdcard 下的文件/目录（-r 递归）
+# Delete files/directories under /sdcard (-r for recursive)
 #
-# 用法:
+# Usage:
 #   sdcard-rm <path>...
 #   sdcard-rm -r <dir>
 #
-# 注意: 媒体库不会因为删除而移除记录，会留指向空文件的幽灵条目（无害）。
-#       唯一的清理办法是别留，或后续由系统自行回收。
+# Note: deleting does not remove media store records; they become ghost entries pointing at
+# missing files (harmless). The only cleanup is not to leave them behind, or let the system
+# collect them later.
 set -eu
 
 if ! id -G | tr ' ' '\n' | grep -qx 1023; then
@@ -22,10 +23,10 @@ for p in "$@"; do
   esac
   case "$p" in
     /sdcard/*|/storage/emulated/0/*) ;;
-    *) echo "拒绝删除 /sdcard 之外的路径: $p" >&2; exit 2 ;;
+    *) echo "refusing to delete a path outside /sdcard: $p" >&2; exit 2 ;;
   esac
 done
 
 rm "$@"
 echo "removed: $*"
-echo "提示: 媒体库记录不会自动移除，可能残留幽灵条目" >&2
+echo "note: media store records are not removed automatically, ghost entries may remain" >&2

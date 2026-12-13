@@ -1,6 +1,6 @@
 #!/bin/sh
-# 幂等地把 ssh 私钥载入常驻 ssh-agent（供 ssh/scp/git 免口令使用）。
-# 不落盘任何口令：凭据只从当前环境的 $SSH_PASS 取。
+# Idempotently load the ssh private key into a persistent ssh-agent (for passwordless ssh/scp/git).
+# No passphrase ever touches disk: credentials come only from $SSH_PASS in the current environment.
 case "${1:-}" in
     -h|--help) sed -n '2,3p' "$0"; exit 0 ;;
 esac
@@ -8,9 +8,9 @@ esac
 SOCK="$HOME/.ssh/agent.sock"
 KEY="$HOME/.ssh/Keys/id_ed25519"
 
-[ -S "$SOCK" ] || exit 0                 # agent 未启动（systemd 用户单元负责）
+[ -S "$SOCK" ] || exit 0                 # agent not started (a systemd user unit handles it)
 SSH_AUTH_SOCK="$SOCK" ssh-add -l >/dev/null 2>&1 && exit 0
-[ -n "$SSH_PASS" ] || exit 0             # 没有口令可用就安静退出，ssh 会回退到 askpass
+[ -n "$SSH_PASS" ] || exit 0             # no passphrase available: exit quietly, ssh falls back to askpass
 
 SSH_AUTH_SOCK="$SOCK" \
 SSH_ASKPASS="$HOME/.ssh/askpass.sh" \
