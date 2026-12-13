@@ -1,98 +1,91 @@
 #!/bin/sh
-# rsh — ssh wrapper for agents/scripts (POSIX targets: Linux / Android / macOS)
+# rsh —— 给 agent/脚本用的 ssh 外壳（POSIX 目标：Linux / Android / macOS）
 #
-# Usage:
-#   rsh <host>                  # interactive login (forced to bash -l)
-#   rsh <host> <cmd> [args...]  # run directly; parsed by the remote bash
-#   rsh -f <host> <local script> # feed a script to remote bash -s (no quoting/heredoc hell)
-#   rsh -f <host> -             # read the script from stdin
-#   rsh -s <host> <single cmd>  # run with sudo -n; compound commands (; && |) are rejected, use -f
-#   rsh -n <host> ...           # native: keep the remote default shell (zsh/sh), no bash
-#   rsh --sess <host> <cmd>     # use a persistent sess session: cd/vars/functions persist (~45ms/command)
-#   rsh --sess -f <host> <script> # same, whole script sent into the persistent session
-#   rsh -C <host> <cmd>         # enter a container (wrapper mode): mapped or sole container, else error
-#   rsh -c <container> <host> <cmd> # enter the named container (wrapper mode); DEPRECATED, see below
-#   rsh -H <host> <cmd>         # force the host shell, ignore mapping/RSH_CONTAINER
-#   rsh -R <host> <cmd>         # re-probe droidspaces/containers (ignore cache)
-#   rsh containers <host>       # show droidspaces and containers on the host, refresh the cache
-#   rsh --raw <host> <cmd>      # skip env injection on the Android root shell (escape hatch)
-#                               # also accepts `rsh <host> --raw <cmd>`
-#   Env: RSH_ANDROID_ENV=auto|1|0 (default auto); RSH_ANDROID_HOSTS, RSH_ANDROID_PROBE,
-#        RSH_NO_ANDROID_ENV, RSH_ANDROID_ENV_TTL
+# 用法：
+#   rsh <host>                  # 交互登录（强制落到 bash -l）
+#   rsh <host> <cmd> [args...]  # 直接执行；强制用远端 bash 解析
+#   rsh -f <host> <本地脚本>     # 把脚本喂给远端 bash -s（免除一切引号/heredoc 地狱）
+#   rsh -f <host> -             # 从 stdin 读脚本
+#   rsh -s <host> <单条命令>     # 用 sudo -n 执行；复合命令（; && |）报错，请改用 -f
+#   rsh -n <host> ...           # native：不改 shell，用远端默认 shell（zsh/sh）
+#   rsh --sess <host> <cmd>     # 走 sess 常驻会话：cd/变量/函数跨命令保留（~45ms/条）
+#   rsh --sess -f <host> <脚本>  # 同上，脚本整段送进常驻会话
+#   rsh -C <host> <cmd>         # 进容器（包装模式）：映射或唯一容器，没有就报错
+#   rsh -c <容器> <host> <cmd>  # 进指定容器（包装模式）
+#   rsh -H <host> <cmd>         # 强制宿主 shell，忽略映射/RSH_CONTAINER
+#   rsh -R <host> <cmd>         # 强制重新探测 droidspaces/容器（忽略缓存）
+#   rsh containers <host>       # 显示该机的 droidspaces 与容器，并刷新缓存
+#   rsh --raw <host> <cmd>      # 跳过 Android root shell 的 env 自动注入（逃生门）
+#                               # 也接受 `rsh <host> --raw <cmd>`
+#   环境：RSH_ANDROID_ENV=auto|1|0（默认 auto）；RSH_ANDROID_HOSTS、RSH_ANDROID_PROBE、
+#         RSH_NO_ANDROID_ENV、RSH_ANDROID_ENV_TTL
 #
-# DEPRECATED: entering a container directly (-c / -C) is deprecated.
-#   Install and configure sshd inside the container, then connect through a dedicated SSH
-#   alias (e.g. `rsh android-c` with Port 22 in ~/.ssh/config). That gives full scp/sess/
-#   ControlMaster semantics and drops the wrapper entirely. `-c` still works but warns.
-#
-# droidspaces container access (Android/KernelSU):
-#   **A bare `rsh <host>` is always the host shell (e.g. the Android shell); nothing is probed.**
-#   To enter a container, choose one of three:
-#     1) The container runs its own sshd → use its dedicated ssh alias (preferred, e.g.
-#        rsh android-c with Port 22 in ~/.ssh/config): full scp/sess/ControlMaster semantics, no wrapper.
-#     2) `rsh -C <host> <cmd>` wraps into the container: use the mapping if present, otherwise probe
-#        (enter only when exactly one container exists).
-#     3) `rsh -c '<container>' <host> <cmd>` names it explicitly (DEPRECATED; prefer option 1).
-#   Mapping file ~/.config/sshkit/containers, one line each: <host><space><container>[<TAB><droidspaces path>]
+# droidspaces 容器直连（Android/KernelSU）：
+#   **默认 `rsh <host>` 就是宿主 shell（例如 Android shell），不做任何探测。**
+#   要进容器，三选一：
+#     1) 容器自己跑着 sshd → 用它专门的 ssh 别名（首选，示例：rsh android-c，
+#        ~/.ssh/config 里 Port 22）——scp/sess/ControlMaster 全套语义都可用，零包装。
+#     2) `rsh -C <host> <cmd>` 包装进容器：有映射用映射，否则现探（只有一个容器才进）。
+#     3) `rsh -c '<容器名>' <host> <cmd>` 明确指定。
+#   映射文件 ~/.config/sshkit/containers，每行：<host><空白><容器名>[<TAB><droidspaces路径>]
 #         linux-host debian-13
 #         android-host  Debian 13<TAB>/data/local/Droidspaces/bin/droidspaces
-#   Container names may contain spaces (up to TAB or end of line); # comments and blank lines are ignored.
-#   Probe results are cached in ~/.cache/sshkit/<host>.container (-R forces a refresh).
-#   Several containers and no mapping → list candidates and exit 2 (use -c or write a mapping).
-#   Legacy behaviour (auto-enter when droidspaces has exactly one container) needs RSH_AUTODETECT=1.
-#   Use `rsh <host>` for the host shell (Android); -H only explicitly disables mapping/RSH_CONTAINER.
-#   Once matched:
-#     rsh <host> <cmd>       → droidspaces -n '<container>' run -- bash --noprofile --norc -c ...
-#     rsh -f <host> <script|->  → droidspaces -n '<container>' run -- bash -s
-#     rsh <host>             → droidspaces -n '<container>' run -- bash -l
-#   Container mode skips the host PATH/agent prelude (no such agent inside the container; probing only misfires).
-#   Back to the host shell: -H/--host-shell or RSH_HOST_SHELL=1.
-#   --sess is incompatible with wrapper mode (the keeper runs on the host) → exit 2; use the container sshd alias for sess/scp.
+#   容器名可含空格（取到 TAB 或行尾），# 注释、空行忽略。
+#   探测结果缓存在 ~/.cache/sshkit/<host>.container（-R 强制刷新）。
+#   有多个容器且没映射 → 列出候选并 exit 2（用 -c 或写映射文件）。
+#   旧行为（有 droidspaces 且只有一个容器就自动进）需要 RSH_AUTODETECT=1 才开启。
+#   宿主 shell（Android）用 `rsh <host>` 即可；-H 只是显式关掉映射/RSH_CONTAINER。
+#   命中后：
+#     rsh <host> <cmd>       → droidspaces -n '<容器>' run -- bash --noprofile --norc -c ...
+#     rsh -f <host> <脚本|->  → droidspaces -n '<容器>' run -- bash -s
+#     rsh <host>             → droidspaces -n '<容器>' run -- bash -l
+#   容器模式跳过宿主的 PATH/agent 前导（容器里没有那套 agent，探测只会误报）。
+#   回宿主 shell：-H/--host-shell 或 RSH_HOST_SHELL=1。
+#   --sess 与容器包装模式不兼容（keeper 在宿主上）→ exit 2；需要 sess/scp 就用容器 sshd 别名。
 #
-# Android root shell (KernelSU) env injection:
-#   On an Android target, ART env is added before the user command; without it:
-#     app_process silently returns rc=0 with 0 bytes (false success); dalvikvm64 aborts (empty BOOTCLASSPATH).
-#   Values come from zygote64 → zygote64_32 → zygote /proc/<pid>/environ (read-only);
-#   only missing/empty variables are filled, existing remote values always win; EXTERNAL_STORAGE
-#   (/storage/emulated/0, else /sdcard) and a default CLASSPATH are added too.
-#   Detection (explicit and safe): hostname in RSH_ANDROID_HOSTS (default host-android), or
-#     ~/.cache/rsh/<host>.android recorded a remote id containing u:r:ksu; probe once only when
-#     ssh resolves to a loopback address (the typical adb forward phone setup) or RSH_ANDROID_PROBE=always
-#     (id contains u:r:ksu, /system/bin/app_process exists, getprop ro.build.version.sdk succeeds).
-#     Plain Linux hosts / containers and other non-loopback targets are never probed and never injected.
-#   Cache: ~/.cache/rsh/<host>.env (first line boot_id, then literal variable values),
-#     TTL=RSH_ANDROID_ENV_TTL seconds (default 600); recomputed automatically when boot_id changes after a reboot/OTA.
-#   Switch: RSH_ANDROID_ENV=auto (default) / 1 (force inject) / 0 (off).
-#   Escape hatch: --raw or RSH_NO_ANDROID_ENV=1 → exactly the old behaviour (no probe, no injection).
-#   Success criterion: output bytes > 0 (rc is unreliable; with missing env app_process is rc=0 with 0 bytes).
+# Android root shell（KernelSU）env 自动注入：
+#   命中 Android 目标时，在执行用户命令前补上 ART 需要的 env，否则：
+#     app_process 静默 rc=0 / 0 字节（假成功）；dalvikvm64 abort（BOOTCLASSPATH 空）。
+#   来源是 zygote64 → zygote64_32 → zygote 的 /proc/<pid>/environ（只读），
+#   只补「缺失/空」的变量，远端已有同名变量一律保留；另补 EXTERNAL_STORAGE
+#   （/storage/emulated/0，不存在则 /sdcard）与 CLASSPATH 默认值。
+#   判定（明确且安全）：主机名在 RSH_ANDROID_HOSTS（默认 host-android），或
+#     ~/.cache/rsh/<host>.android 记录过远程 id 含 u:r:ksu；只有 ssh 解析到
+#     回环地址（adb forward 手机的典型形态）或 RSH_ANDROID_PROBE=always 时才探测一次
+#     （id 含 u:r:ksu、/system/bin/app_process 存在、getprop ro.build.version.sdk 成功）。
+#     普通 Linux 主机 / 容器等非回环目标永不探测、永不注入。
+#   缓存：~/.cache/rsh/<host>.env（首行 boot_id + 变量字面值），
+#     TTL=RSH_ANDROID_ENV_TTL 秒（默认 600）；重启/OTA 后 boot_id 变化自动重算。
+#   开关：RSH_ANDROID_ENV=auto（默认）/ 1（强制注入）/ 0（关闭）。
+#   逃生门：--raw 或 RSH_NO_ANDROID_ENV=1 → 与旧行为完全一致（不探测、不注入）。
+#   成功判据：输出字节数 > 0（rc 不可信；缺 env 时 app_process 是 rc=0/0 字节）。
 #
-# What it does:
-#   1) Local: call ssh-unlock only when the agent is locked (inline ssh-add -l first, saves a fork)
-#   2) Reuse the ControlMaster connection (second command ~0.05s)
-#   3) **Force bash**: LLM knowledge defaults to bash, so if the remote login shell is zsh/sh,
-#      `rsh host 'cmd'` still runs the command under bash -c rather than zsh -c; the command is
-#      base64-encoded locally and decoded remotely via `eval "$(printf %s B64 | base64 -d)"`,
-#      with no second round of quote parsing. Falls back to sh when the remote has no bash.
-#   4) -f mode: ssh host 'bash -s' < file — the script may use any quotes, variables, pipes
-#   5) Prepend ~/.local/bin to the remote PATH (when it exists; not with -n)
-#   6) Remote ssh-agent **self-heals on demand** (when the command involves git/ssh/scp/sftp/rsync):
-#      one ssh-add -l check → restart the agent if the socket is stale → ssh-unlock again.
-#      Control: RSH_AGENT=auto|always|off (default auto; off = touch neither local nor remote),
-#      RSH_NO_AGENT_FIX=1 disables it entirely.
-#      Failures degrade silently: one diagnostic line on stderr, the command is never blocked.
+# 做的事：
+#   1) 本地：agent 未解锁时才调 ssh-unlock（先内联 ssh-add -l，省一次 fork）
+#   2) 复用 ControlMaster 连接（第二条命令 ~0.05s）
+#   3) **强制 bash**：LLM 的默认知识是 bash，远端若把 zsh/sh 设成登录 shell，
+#      `rsh host 'cmd'` 会把命令交给 bash -c 而不是 zsh -c；命令本地 base64 编码，
+#      远端 `eval "$(printf %s B64 | base64 -d)"`，不经任何二次引号解析。
+#      远端没有 bash 时自动退回 sh。
+#   4) -f 模式：ssh host 'bash -s' < file —— 脚本里可以随便写引号、变量、管道
+#   5) 远端 PATH 前置 ~/.local/bin（存在时，-n 除外）
+#   6) 远端 ssh-agent **按需自愈**（命令涉及 git/ssh/scp/sftp/rsync 时）：
+#      一次 ssh-add -l 判定 → 陈旧 socket 就重启 agent → 再 ssh-unlock。
+#      控制：RSH_AGENT=auto|always|off（默认 auto；off = 本地与远端都不碰），
+#      RSH_NO_AGENT_FIX=1 彻底关闭。
+#      失败静默降级，只在 stderr 打一行诊断，不阻塞命令。
 
 set -u
 
 self=$(basename "$0")
 agent_mode=${RSH_AGENT:-auto}
 no_fix=${RSH_NO_AGENT_FIX:-0}
-# Word-boundary regex for "could this command need an agent" (local grep, no remote round-trip)
+# 判断「这条命令是否可能要 agent」的词边界正则（本地 grep，不占远端往返）
 agent_re='(^|[^[:alnum:]_.-])(git|ssh|scp|sftp|rsync)([[:space:]]|$|-)'
 
-# Local agent: probe inline first (ssh-add -l ~6ms; when healthy, skip forking ssh-unlock, saves ~25ms);
-# rc=2 means a stale socket or dead agent (unit failed) → restart in place, then unlock (same failure
-# mode as the remote side). Machines without a persistent agent (no socket, no local unit) are left
-# alone. RSH_AGENT=off leaves the local side untouched too.
+# 本地 agent：先内联探测（ssh-add -l ~6ms，好着就不 fork ssh-unlock，省 ~25ms）；
+# rc=2 说明 socket 陈旧或 agent 已死（unit 失败）→ 就地重启再解锁（与远端同一套故障）。
+# 没有持久 agent 的机器（无 socket 也无本机 unit）不打扰。RSH_AGENT=off 连本地也不碰。
 if [ "$no_fix" != 1 ] && [ "$agent_mode" != off ]; then
     local_rc=0
     if [ -e "$HOME/.ssh/agent.sock" ]; then
@@ -105,7 +98,7 @@ if [ "$no_fix" != 1 ] && [ "$agent_mode" != off ]; then
         if command -v systemctl >/dev/null 2>&1; then
             systemctl --user restart ssh-agent >/dev/null 2>&1 || true
         fi
-        # the agent needs a few ms to come up; a direct ssh-add would hit Connection refused
+        # agent 起来要几毫秒，直接 ssh-add 会撞 Connection refused
         _w=0
         while [ "$local_rc" -eq 2 ] && [ "$_w" -lt 10 ]; do
             sleep 0.1
@@ -131,7 +124,6 @@ refresh=0
 raw=0
 opt_container=""
 opt_ctr=0
-ctr_deprecated=0
 while [ $# -gt 0 ]; do
     case "$1" in
         -f) mode=file; shift ;;
@@ -143,35 +135,28 @@ while [ $# -gt 0 ]; do
         -C|--ctr) opt_ctr=1; shift ;;
         --raw) raw=1; shift ;;
         -c|--container)
-            [ $# -ge 2 ] || { echo "$self: -c requires a container name" >&2; exit 2; }
-            ctr_deprecated=1
+            [ $# -ge 2 ] || { echo "$self: -c 需要容器名" >&2; exit 2; }
             opt_container=$2; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         --) shift; break ;;
-        -*) echo "$self: unknown option $1" >&2; exit 2 ;;
+        -*) echo "$self: 未知选项 $1" >&2; exit 2 ;;
         *) break ;;
     esac
 done
-
-if [ "$ctr_deprecated" -eq 1 ]; then
-    echo "$self: warning: -c is deprecated; install and configure sshd inside the container and" >&2
-    echo "      connect through a dedicated ssh alias (e.g. rsh android-c, Port 22 in ~/.ssh/config)" >&2
-    echo "      instead of direct container exec. Run '$self --help' for details." >&2
-fi
 
 subcmd=""
 if [ "${1:-}" = containers ]; then
     subcmd=containers
     shift
-    [ $# -ge 1 ] || { echo "$self: usage: $self containers <host>" >&2; exit 2; }
+    [ $# -ge 1 ] || { echo "$self: 用法: $self containers <host>" >&2; exit 2; }
 fi
 
 [ $# -ge 1 ] || { usage; exit 2; }
 host=$1; shift
-# Options are also accepted after the host: `rsh host-android --raw '<cmd>'` (escape hatch)
+# 选项写在主机名之后也认：`rsh host-android --raw '<cmd>'`（逃生门）
 if [ "${1:-}" = --raw ]; then raw=1; shift; fi
 
-# ---- droidspaces containers: explicit mapping first; otherwise auto-probe (enter only a sole container) ----
+# ---- droidspaces 容器：显式映射优先；未配置时自动探测（只有一个容器才进）----
 CONTAINERS_FILE=${SSHKIT_CONTAINERS:-"$HOME/.config/sshkit/containers"}
 DS=${RSH_DROIDSPACES:-/data/local/Droidspaces/bin/droidspaces}
 CACHE_DIR=${SSHKIT_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/sshkit}
@@ -180,17 +165,16 @@ container_name=""
 container_ds=$DS
 in_container=0
 
-# single-quote a value; reject values containing a single quote (container names/paths should not have any)
+# 单引号引用；值里出现单引号直接拒绝（容器名/路径不该有）
 shq() {
     case "$1" in
-        *\'*) echo "$self: value contains a single quote, cannot quote it safely: $1" >&2; exit 2 ;;
+        *\'*) echo "$self: 该值含单引号，无法安全引用: $1" >&2; exit 2 ;;
     esac
     printf "'%s'" "$1"
 }
 
-# Mapping line hit → print "<container>\t<droidspaces path>" (path may be empty); rc=1 when absent.
-# Container names may contain spaces: everything before the TAB is the name, after it the optional
-# path (leading comment lines are skipped).
+# 命中映射行 → 打印 "<容器名>\t<droidspaces路径>"（路径可空），未命中 rc=1。
+# 容器名允许空格：TAB 之前全是名字，TAB 之后是可选路径（不会出现在行首注释里）。
 container_lookup() {
     [ -f "$CONTAINERS_FILE" ] || return 1
     awk -v h="$1" '
@@ -214,8 +198,8 @@ container_lookup() {
     ' "$CONTAINERS_FILE"
 }
 
-# One ssh call returns "droidspaces path + show output": @@none / @@bin\t<path>\n<b64(show)>
-# Returns 0 if droidspaces exists, 1 if the host lacks it, 2 on connect failure or garbled output.
+# 一次 ssh 拿回「droidspaces 路径 + show 输出」：@@none / @@bin\t<path>\n<b64(show)>
+# 返回 0 有 droidspaces，1 宿主没有，2 连不上/输出异常。
 probe_remote() {
     _dsq=$(shq "$DS")
     _probe="_ds=$_dsq
@@ -256,13 +240,13 @@ cache_write() {
     fi
 }
 
-# container list (reused by rsh containers)
+# 容器清单（供 rsh containers 复用）
 print_container_list() {
     printf '%s\n' "$p_list" | awk -F'\t' '{ printf "  %-24s pid=%s\n", $1, $2 }'
 }
 
-# Container mode is enabled **only on explicit request**: -C / -c / RSH_CONTAINER / RSH_AUTODETECT=1.
-# A bare `rsh <host>` is always the host shell (e.g. Android): no probe, no mapping.
+# 容器模式只在**显式请求**时启用：-C / -c / RSH_CONTAINER / RSH_AUTODETECT=1。
+# 裸 `rsh <host>` 永远是宿主 shell（例：Android），不探测、不读映射。
 _req=0
 [ -n "$opt_container" ] && _req=1
 [ -n "${RSH_CONTAINER:-}" ] && _req=1
@@ -272,7 +256,7 @@ _req=0
 if [ "$host_shell" -eq 0 ] && [ "${RSH_HOST_SHELL:-0}" != 1 ] && [ "$subcmd" != containers ] && [ "$_req" -eq 1 ]; then
     _want=${opt_container:-${RSH_CONTAINER:-}}
     if [ -n "$_want" ]; then
-        # -c / RSH_CONTAINER has top priority; the mapping does not override it
+        # -c / RSH_CONTAINER 最高优先级，映射不覆盖它
         container_name=$_want
         in_container=1
     elif _m=$(container_lookup "$host"); then
@@ -292,7 +276,7 @@ if [ "$host_shell" -eq 0 ] && [ "${RSH_HOST_SHELL:-0}" != 1 ] && [ "$subcmd" != 
             [ -n "$_cds" ] && container_ds=$_cds
             in_container=1
         elif [ "$_cached" -eq 1 ] && [ "$_cacheval" = none ] && [ "$opt_ctr" -eq 0 ]; then
-            :  # legacy auto mode: a cached "no containers" result stops re-probing
+            :  # 旧自动模式：缓存说“没有容器”就不再重复探测
         else
             _prc=0; probe_remote || _prc=$?
             case $_prc in
@@ -307,27 +291,27 @@ if [ "$host_shell" -eq 0 ] && [ "${RSH_HOST_SHELL:-0}" != 1 ] && [ "$subcmd" != 
                     elif [ "$_cnt" -eq 0 ]; then
                         cache_write none
                         if [ "$opt_ctr" -eq 1 ]; then
-                            echo "$self: $host has droidspaces but no running container." >&2
+                            echo "$self: $host 上有 droidspaces，但没有正在运行的容器。" >&2
                             exit 2
                         fi
                     else
-                        echo "$self: $host has multiple droidspaces containers; cannot choose automatically:" >&2
+                        echo "$self: $host 上有多个 droidspaces 容器，无法自动选择：" >&2
                         print_container_list >&2
-                        echo "      name one with -c '<container>', or add a mapping: $CONTAINERS_FILE ← $host <container>" >&2
-                        echo "      to stay on the host shell, drop -C (the host is the default)." >&2
+                        echo "      用 -c '<容器名>' 指定，或写映射：$CONTAINERS_FILE ← $host <容器名>" >&2
+                        echo "      要留在宿主 shell 就不加 -C（默认就是宿主）。" >&2
                         exit 2
                     fi ;;
                 1)
                     cache_write none
                     if [ "$opt_ctr" -eq 1 ]; then
-                        echo "$self: the host of $host has no droidspaces; cannot enter a container (drop -C for the host shell)." >&2
+                        echo "$self: $host 的宿主上没有 droidspaces，无法进容器（去掉 -C 即为宿主 shell）。" >&2
                         exit 2
                     fi ;;
                 *)
                     if [ "$opt_ctr" -eq 1 ]; then
-                        echo "$self: failed to probe $host (ssh unreachable?)." >&2
+                        echo "$self: 探测 $host 失败（ssh 连不上？）。" >&2
                         exit 2
-                    fi ;;  # legacy auto mode: an ssh failure is not cached; the main command reports it
+                    fi ;;  # 旧自动模式：ssh 本身失败不缓存，交给主命令报错
             esac
         fi
     fi
@@ -340,7 +324,7 @@ if [ "$subcmd" = containers ]; then
             printf 'droidspaces: %s\n' "$p_bin"
             _cnt=$(printf '%s' "$p_list" | awk 'NF { n++ } END { print n + 0 }')
             if [ "$_cnt" -eq 0 ]; then
-                echo "  (no containers)"
+                echo "  （没有容器）"
                 cache_write none
             else
                 print_container_list
@@ -348,29 +332,28 @@ if [ "$subcmd" = containers ]; then
                     container_name=$(printf '%s\n' "$p_list" | cut -f1)
                     _line=$(printf '%s\t%s' "$container_name" "$p_bin")
                     cache_write "$_line"
-                    echo "cached: the next $self -C $host ... goes straight into this container (-R to refresh)"
+                    echo "已缓存：下次 $self -C $host ... 直接进该容器（-R 刷新）"
                 else
-                    echo "multiple containers: use -c '<container>' (deprecated) or the mapping file $CONTAINERS_FILE" >&2
+                    echo "多个容器：请用 -c '<容器名>' 或映射文件 $CONTAINERS_FILE" >&2
                     exit 3
                 fi
             fi
             exit 0 ;;
-        1) cache_write none; echo "$self: $host has no droidspaces (staying on the host shell)" >&2; exit 3 ;;
-        *) echo "$self: cannot connect to $host" >&2; exit 3 ;;
+        1) cache_write none; echo "$self: $host 上没有 droidspaces（回宿主 shell）" >&2; exit 3 ;;
+        *) echo "$self: 连不上 $host" >&2; exit 3 ;;
     esac
 fi
 
 if [ "$in_container" -eq 1 ] && [ "$use_sess" -eq 1 ]; then
-    echo "$self: --sess is incompatible with container wrapper mode (the sess keeper runs on the host shell)." >&2
-    echo "      drop --sess (plain ssh); if the container runs its own sshd use its alias; or add -H to stay on the host." >&2
+    echo "$self: --sess 与容器包装模式不兼容（sess keeper 在宿主 shell 上）。" >&2
+    echo "      去掉 --sess（普通 ssh）；容器自己跑了 sshd 时改用它的别名；或加 -H 留在宿主。" >&2
     exit 2
 fi
 
-# ---- Android root shell (KernelSU) env injection ------------------------------
-# Only prepend exports to the remote command prelude; quoting semantics stay intact: the user
-# command still travels as base64.
-# Switch: RSH_ANDROID_ENV=auto (default) / 1 (force inject) / 0 (off);
-#         --raw and RSH_NO_ANDROID_ENV=1 are equivalent to 0.
+# ---- Android root shell（KernelSU）env 自动注入 ------------------------------
+# 只往「远端命令前导」里加一段导出，不动引号语义：用户命令照旧 base64 过去。
+# 开关：RSH_ANDROID_ENV=auto（默认）/ 1（强制注入）/ 0（关闭）；
+#       --raw 与 RSH_NO_ANDROID_ENV=1 等价于 0。
 ae_mode=${RSH_ANDROID_ENV:-auto}
 [ "$raw" -eq 1 ] && ae_mode=0
 [ "${RSH_NO_ANDROID_ENV:-0}" = 1 ] && ae_mode=0
@@ -385,13 +368,13 @@ ae_boot=""
 ae_snippet=""
 android_env_prelude=""
 
-# single-quoted literal (embedded single quotes escaped POSIX-style: ' -> '\'')
+# 单引号字面值（值里的单引号按 POSIX 方式转义：' -> '\''）
 ae_quote() {
     printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
-# One-shot remote extraction: boot_id + whitelisted variables (NUL → newline; read-only /proc, no device writes)
-# pid order: zygote64 → zygote64_32 → zygote (no single-point assumption across ROMs / bitness)
+# 远端一次性提取：boot_id + 白名单变量（NUL → 行；只读 /proc，不写设备）
+# pid 顺序：zygote64 → zygote64_32 → zygote（不同 ROM/位数配置不再是单点假设）
 _ae_extract=$(cat <<'EOS'
 _rsh_ae_pid=
 for _rsh_ae_n in zygote64 zygote64_32 zygote; do
@@ -409,7 +392,7 @@ EOS
 )
 _ae_extract=$(printf '%s\n' "$_ae_extract" | sed "s#AE_RE_PLACEHOLDER#$AE_RE#")
 
-# Remote inline recompute (cache miss / first run): the same read-only /proc logic
+# 远端内联重算（缓存失效/首次）：同样是只读 /proc 的等价逻辑
 _ae_inline=$(cat <<'EOS'
 _rsh_ae_pid=
 for _rsh_ae_n in zygote64 zygote64_32 zygote; do
@@ -433,7 +416,7 @@ EOS
 )
 _ae_inline=$(printf '%s\n' "$_ae_inline" | sed "s#AE_RE_PLACEHOLDER#$AE_RE#")
 
-# One-shot probe (read-only): id + /system/bin/app_process present / getprop ro.build.version.sdk succeeds
+# 一次性探测（只读）：id + /system/bin/app_process 存在 / getprop ro.build.version.sdk 成功
 _ae_probe_cmd='_i=$(id 2>/dev/null)
 printf "%s\n" "$_i"
 if [ -x /system/bin/app_process ] || [ -x /system/bin/app_process64 ]; then
@@ -450,7 +433,7 @@ ae_marker() {
     fi
 }
 
-# Cache freshness (mtime within TTL); try GNU and BSD stat
+# 缓存新鲜度（mtime 在 TTL 内）；GNU/BSD stat 都试一下
 ae_fresh() {
     [ -f "$AE_CACHE" ] || return 1
     _ae_m=$(stat -c %Y "$AE_CACHE" 2>/dev/null || stat -f %m "$AE_CACHE" 2>/dev/null) || return 1
@@ -458,7 +441,7 @@ ae_fresh() {
     [ "$(( $(date +%s) - _ae_m ))" -le "$AE_TTL" ]
 }
 
-# Recompute and store locally: first line boot_id, then fill-only literal assignments
+# 重算并落本地缓存：首行 boot_id，其余为「只补缺失」的字面值赋值
 android_env_refresh() {
     _ae_out=$(ssh -T "$host" "$_ae_extract" </dev/null 2>/dev/null) || return 1
     case "$_ae_out" in
@@ -485,7 +468,7 @@ android_env_refresh() {
     return 0
 }
 
-# Build the injection prelude: boot_id match → cached literals (zero /proc scans); otherwise inline recompute
+# 拼出注入前导：boot_id 命中 → 用缓存字面值（零 /proc 扫描）；否则内联重算
 android_prelude() {
     printf '%s\n' '_rsh_ae_cached=0'
     if [ -n "$ae_boot" ] && [ -n "$ae_snippet" ]; then
@@ -512,12 +495,12 @@ fi'
     printf '%s\n' 'unset _rsh_ae_cached'
 }
 
-# Detection (RSH_ANDROID_ENV: auto (default) / 1=force on / 0=off):
-#   * forced on / hostname in RSH_ANDROID_HOSTS (default host-android);
-#   * or ~/.cache/rsh/<host>.android recorded ksu;
-#   * otherwise probe once only when "ssh resolves to a loopback address" or RSH_ANDROID_PROBE=always
-#     (id contains u:r:ksu, /system/bin/app_process exists, getprop ro.build.version.sdk succeeds).
-# Non-Android targets (plain Linux hosts / containers) get no marker, no probe, no injection.
+# 判定（RSH_ANDROID_ENV：auto（默认）/ 1=强制开 / 0=关）：
+#   * 强制命中 / 主机名在 RSH_ANDROID_HOSTS（默认 host-android）；
+#   * 或 ~/.cache/rsh/<host>.android 记录过 ksu；
+#   * 否则只在「ssh 解析到回环地址」或 RSH_ANDROID_PROBE=always 时探测一次
+#     （id 含 u:r:ksu、/system/bin/app_process 存在、getprop ro.build.version.sdk 成功）。
+# 非 Android（普通 Linux 主机/容器）不落标记、不探测、不注入。
 if [ "$in_container" -eq 0 ] && [ "$use_sess" -eq 0 ]; then
     case "$ae_mode" in
         0|off|no|false) android=0 ;;
@@ -561,20 +544,20 @@ if [ "$android" -eq 1 ]; then
     android_env_prelude=$(android_prelude)
 fi
 
-# Prepend ~/.local/bin to the remote PATH (builtins only, no fork; -n keeps native semantics)
+# 远端 PATH 前置 ~/.local/bin（纯内建，无 fork；-n 保持原生语义不动）
 path_prelude='case ":$PATH:" in
   *":$HOME/.local/bin:"*) ;;
   *) if [ -d "$HOME/.local/bin" ]; then PATH="$HOME/.local/bin:$PATH"; export PATH; fi ;;
 esac'
 
-# Remote agent probe + self-heal (POSIX sh, works under remote sh/zsh/bash).
-# Never delete/restart an SSH_AUTH_SOCK that points at an external (forwarded) agent; passphrases come only from the remote env.
+# 远端 agent 探测 + 自愈（POSIX sh，兼容远端 sh/zsh/bash）。
+# 绝不删除/重启指向外部（转发）agent 的 SSH_AUTH_SOCK；口令只从远端环境取。
 agent_prelude='_rsh_sock=$HOME/.ssh/agent.sock
 if [ -z "${SSH_AUTH_SOCK:-}" ] && [ -S "$_rsh_sock" ]; then SSH_AUTH_SOCK=$_rsh_sock; export SSH_AUTH_SOCK; fi
 _rsh_broke=0
 _rsh_rc=2
 if [ -n "${SSH_AUTH_SOCK:-}" ]; then ssh-add -l >/dev/null 2>&1; _rsh_rc=$?; fi
-# only fix machines that have a persistent agent: socket exists (even stale) or a local unit exists
+# 只有「装了常驻 agent」的机器才修：socket 存在（含陈旧）或本机 unit 存在
 _rsh_persist=0
 if [ -e "$_rsh_sock" ] || [ -f "$HOME/.config/systemd/user/ssh-agent.service" ]; then _rsh_persist=1; fi
 if [ "$_rsh_rc" -eq 2 ] && [ "$_rsh_persist" -eq 1 ] && { [ -z "${SSH_AUTH_SOCK:-}" ] || [ "${SSH_AUTH_SOCK}" = "$_rsh_sock" ]; }; then
@@ -601,11 +584,11 @@ if [ "$_rsh_rc" -ne 0 ] && [ "$_rsh_persist" -eq 1 ] && command -v bash >/dev/nu
     ssh-add -l >/dev/null 2>&1; _rsh_rc=$?
 fi
 if [ "$_rsh_rc" -ne 0 ] && { [ "$_rsh_broke" -eq 1 ] || { [ "$_rsh_persist" -eq 1 ] && [ -S "$_rsh_sock" ]; }; }; then
-    echo "rsh: remote ssh-agent has no usable identity (socket=${SSH_AUTH_SOCK:-unset}); git/ssh may fail with publickey; run on that host: rm -f ~/.ssh/agent.sock && systemctl --user restart ssh-agent && ssh-unlock" >&2
+    echo "rsh: 远端 ssh-agent 无可用身份（socket=${SSH_AUTH_SOCK:-未设置}），git/ssh 可能报 publickey 失败；在该机执行: rm -f ~/.ssh/agent.sock && systemctl --user restart ssh-agent && ssh-unlock" >&2
 fi
 unset _rsh_sock _rsh_rc _rsh_broke _rsh_w _rsh_persist'
 
-# whether this command is worth probing the remote agent for (local decision only)
+# 这条命令是否值得探测远端 agent（纯本地判断）
 agent_wanted() {
     case "$agent_mode" in
         off) return 1 ;;
@@ -615,13 +598,13 @@ agent_wanted() {
     printf '%s' "$1" | grep -Eq "$agent_re"
 }
 
-# Build the inner "local base64 → remote decode + eval" string (no outer interpreter, no single quotes).
+# 生成「本地 base64 → 远端解码后 eval」的内层串（不含外层解释器，无单引号）。
 b64_eval() {
     b64=$(printf '%s' "$1" | base64 | tr -d '\n')
     printf 'eval "$(printf %%s %s | base64 -d 2>/dev/null || printf %%s %s | base64 -D)"' "$b64" "$b64"
 }
 
-# Wrap script text into a string the remote runs under bash.
+# 把一段脚本文本包成「远端强制 bash 执行」的命令串。
 wrap() {
     _e=$(b64_eval "$1")
     if [ "$native" -eq 1 ]; then
@@ -631,14 +614,14 @@ wrap() {
     fi
 }
 
-# container prefix: <ds> -n '<container>' run --
+# 容器前缀：<ds> -n '<容器>' run --
 cprefix() {
     printf '%s -n %s run --' "$(shq "$container_ds")" "$(shq "$container_name")"
 }
 
-# -s only works for a single command: sudoers authorises by command path, so wrapping it in bash
-# is always denied; silently prefixing only the first segment of a compound command is worse
-# (mixed errors, easy to misjudge) → reject outright. Allow `\;` (the usual find -exec form).
+# -s 只对「单条命令」成立：sudoers 按命令路径授权，包一层 bash 必被拒；
+# 复合命令静默只给第一段加 sudo 更糟（报错混排、极易误判）→ 直接拒绝。
+# 放行 `\;`（find -exec 的常规写法）。
 sudo_check() {
     case "$1" in
         *'
@@ -647,26 +630,26 @@ sudo_check() {
     esac
     printf '%s' "$1" | grep -Eq '&&|[|]|(^|[^\\]);' && bad=1
     if [ "$bad" -eq 1 ]; then
-        echo "$self: -s supports a single command only (sudoers authorises by command path; bash cannot wrap it)." >&2
-        echo "      for compound commands (; && |) use: $self -f <host> <script> and write sudo -n on the lines that need it" >&2
-        echo "      (if these characters only appear inside arguments, use -f as well)" >&2
+        echo "$self: -s 只支持单条命令（sudoers 按命令路径授权，不能包一层 bash）。" >&2
+        echo "      复合命令（; && |）请改用：$self -f <host> <脚本>，在脚本里对需要的行写 sudo -n" >&2
+        echo "      （若只是参数里含这些字符，同样走 -f）" >&2
         exit 2
     fi
 }
 
 if [ "$mode" = file ]; then
     src=${1:-}
-    [ -n "$src" ] || { echo "$self: -f requires a script path (use - for stdin)" >&2; exit 2; }
+    [ -n "$src" ] || { echo "$self: -f 需要脚本路径（用 - 表示 stdin）" >&2; exit 2; }
     if [ "$sudo_run" -eq 1 ]; then
-        echo "$self: -s has no effect in -f mode (write sudo -n in the script yourself)" >&2
+        echo "$self: -f 模式下 -s 无效（脚本里请自己写 sudo -n）" >&2
     fi
     if [ "$in_container" -eq 1 ]; then
-        # feed the script straight from stdin to bash -s inside the container; skip the host PATH/agent prelude.
+        # 脚本直接从 stdin 喂给容器里的 bash -s；不跑宿主 PATH/agent 前导。
         if [ "$native" -eq 1 ]; then _interp='sh -s'; else _interp='bash --noprofile --norc -s'; fi
         if [ "$src" = "-" ]; then
             exec ssh -T "$host" "$(cprefix) $_interp"
         fi
-        [ -r "$src" ] || { echo "$self: cannot read $src" >&2; exit 2; }
+        [ -r "$src" ] || { echo "$self: 读不到 $src" >&2; exit 2; }
         exec ssh -T "$host" "$(cprefix) $_interp" < "$src"
     fi
     if [ "$native" -eq 1 ]; then
@@ -676,7 +659,7 @@ if [ "$mode" = file ]; then
     fi
     if [ "$use_sess" -eq 1 ]; then
         if [ "$src" = "-" ]; then body=$(cat); else
-            [ -r "$src" ] || { echo "$self: cannot read $src" >&2; exit 2; }
+            [ -r "$src" ] || { echo "$self: 读不到 $src" >&2; exit 2; }
             body=$(cat "$src")
         fi
         if [ "$sudo_run" -eq 1 ]; then
@@ -689,20 +672,20 @@ $body"
 $pre"; fi
         exec "$HOME/.local/bin/sess" run "$host" "$pre"
     fi
-    # non-sess: splice the prelude into the remote command (stdin stays for the script body, keeping the stream)
+    # 非 sess：前导脚本拼在远端命令里（stdin 留给脚本本体，保持流式）
     pre=""
     [ "$android" -eq 1 ] && pre=$android_env_prelude
     [ "$native" -eq 1 ] || pre="$path_prelude
 $pre"
     if [ "$src" = "-" ]; then
-        # stdin cannot be pre-read (it streams into bash -s) → probe only when RSH_AGENT=always
+        # stdin 不能预读（要流式喂给 bash -s）→ 只有 RSH_AGENT=always 才探测
         [ "$agent_mode" = always ] && [ "$no_fix" != 1 ] && pre="$agent_prelude
 $pre"
     elif [ -r "$src" ] && agent_wanted "$(cat "$src")"; then
         pre="$agent_prelude
 $pre"
     fi
-    [ -r "$src" ] || { [ "$src" = "-" ] || { echo "$self: cannot read $src" >&2; exit 2; }; }
+    [ -r "$src" ] || { [ "$src" = "-" ] || { echo "$self: 读不到 $src" >&2; exit 2; }; }
     if [ -n "$pre" ]; then
         b64=$(printf '%s' "$pre" | base64 | tr -d '\n')
         pre="eval \"\$(printf %s $b64 | base64 -d 2>/dev/null || printf %s $b64 | base64 -D)\"; "
@@ -715,22 +698,22 @@ fi
 
 if [ $# -eq 0 ]; then
     if [ "$use_sess" -eq 1 ]; then
-        echo "$self: --sess is a non-interactive session; for an interactive shell run $self $host" >&2
+        echo "$self: --sess 是非交互会话，交互请直接 $self $host" >&2
         exit 2
     fi
     if [ "$in_container" -eq 1 ]; then
-        # interactive uses run -- bash -l (it reads /etc/profile); enter hangs under ssh -t
+        # 交互用 run -- bash -l（能读 /etc/profile）；enter 在 ssh -t 下会挂住
         if [ "$native" -eq 1 ]; then exec ssh -t "$host" "$(cprefix) sh -l"; fi
         exec ssh -t "$host" "$(cprefix) bash -l"
     fi
     if [ "$android" -eq 1 ]; then
-        # Android has no bash: inject env, then start a login sh
+        # Android 无 bash：先注入 env，再开登录 sh
         exec ssh -t "$host" "$(b64_eval "$android_env_prelude"); exec sh -l"
     fi
     if [ "$native" -eq 1 ]; then
         exec ssh -t "$host"
     fi
-    # interactive: a login bash (reads /etc/profile, ~/.profile, etc.) so bash syntax never lands in zsh
+    # 交互：登录 bash（读 /etc/profile、~/.profile 等），避免在 zsh 里手敲 bash 语法
     exec ssh -t "$host" 'if command -v bash >/dev/null 2>&1; then exec bash -l; else exec sh -l; fi'
 fi
 
@@ -739,15 +722,15 @@ if [ "$sudo_run" -eq 1 ]; then
 fi
 
 if [ "$in_container" -eq 1 ]; then
-    # Skip the host PATH/agent prelude: the container has no such socket; probing only misfires.
-    # The command is still base64-encoded locally and parsed by bash inside the container.
+    # 跳过宿主 PATH/agent 前导：容器里没有那套 socket，探测只会误报。
+    # 命令照旧本地 base64，由容器里的 bash 解析。
     if [ "$sudo_run" -eq 1 ]; then _body="sudo -n $*"; else _body=$*; fi
     if [ "$native" -eq 1 ]; then _shell='sh -c'; else _shell='bash --noprofile --norc -c'; fi
     exec ssh -T "$host" "$(cprefix) $_shell $(shq "$(b64_eval "$_body")")"
 fi
 
 if [ "$use_sess" -eq 1 ]; then
-    # The persistent session already runs bash and keeps cd/variables across commands; skip wrap (avoids double base64)
+    # 常驻会话内部已是 bash，且 cd/变量跨命令保留；不再套 wrap（避免二次 base64）
     if [ "$sudo_run" -eq 1 ]; then
         exec "$HOME/.local/bin/sess" run "$host" "sudo -n $*"
     fi
@@ -760,8 +743,8 @@ $body"; fi
 fi
 
 if [ "$sudo_run" -eq 1 ]; then
-    # sudoers authorises by command path, so sudo -n must sit directly on the user command, never in bash.
-    # Compound commands are already rejected in sudo_check (use -f).
+    # sudoers 按「命令路径」授权，所以 sudo -n 必须贴着用户命令，不能包 bash。
+    # 复合命令已在 sudo_check 里拒绝（改用 -f）。
     if [ "$android" -eq 1 ]; then
         exec ssh -T "$host" "$(wrap "$android_env_prelude
 sudo -n $*")"

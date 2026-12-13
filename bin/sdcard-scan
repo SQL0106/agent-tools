@@ -1,12 +1,11 @@
 #!/bin/bash
-# Trigger an Android MediaProvider scan of files under /sdcard.
-# Background: /sdcard is a bind mount of /data/media/0 (bypassing FUSE), so writes inside the
-# container never reach the media store.
+# 触发 Android MediaProvider 扫描 /sdcard 下的文件
+# 背景：/sdcard 是 bind 的 /data/media/0（绕过 FUSE），容器内写入不会通知媒体库。
 #
-# Usage:
-#   sdcard-scan <path>...              scan the given files/directories (/sdcard/... or /storage/emulated/0/...)
-#   sdcard-scan -r [minutes] [dir]     scan files modified in the last N minutes (default 15, /sdcard)
-#   Examples:
+# 用法:
+#   sdcard-scan <path>...            扫描指定文件/目录（/sdcard/... 或 /storage/emulated/0/...）
+#   sdcard-scan -r [分钟] [目录]     扫描最近 N 分钟内修改的文件（默认 15 分钟、/sdcard）
+#   例:
 #     sdcard-scan /sdcard/DCIM/a.jpg
 #     sdcard-scan -r 30
 #     sdcard-scan -r 10 /sdcard/Download
@@ -21,7 +20,7 @@ scan_one() {
     /*)                    rel="${p#/}" ;;
     *)                     rel="$p" ;;
   esac
-  # Call twice: the first scan sometimes misses (MediaProvider is asynchronous), the second sticks
+  # 调两次：首次 scan 偶发不入库（MediaProvider 异步），第二次稳定
   local i
   for i in 1 2; do
     rsh host-android \
@@ -34,7 +33,7 @@ scan_one() {
 if [ "${1:-}" = "-r" ]; then
   mins="${2:-15}"
   dir="${3:-/sdcard}"
-  [ -d "$dir" ] || { echo "directory not found: $dir" >&2; exit 1; }
+  [ -d "$dir" ] || { echo "目录不存在: $dir" >&2; exit 1; }
   find "$dir" -xdev -type f -mmin "-$mins" -print0 2>/dev/null |
   while IFS= read -r -d '' f; do
     scan_one "$f" || true
@@ -42,7 +41,7 @@ if [ "${1:-}" = "-r" ]; then
   exit 0
 fi
 
-[ $# -gt 0 ] || { echo "usage: sdcard-scan <path>... | sdcard-scan -r [minutes] [dir]" >&2; exit 1; }
+[ $# -gt 0 ] || { echo "usage: sdcard-scan <path>... | sdcard-scan -r [分钟] [目录]" >&2; exit 1; }
 
 rc=0
 for p in "$@"; do

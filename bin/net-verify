@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
-"""net-verify — local network self-check (TUN / mihomo / DNS / HTTP mirrors).
+"""net-verify — 本机网络配置自检（TUN / mihomo / DNS / HTTP 镜像）。
 
-Read-only: changes no configuration and sends no write requests. The mihomo secret is read
-from the config and kept in memory only (HTTP header); never printed, never written to disk,
-never passed in argv.
+只读：不改任何配置、不发写请求。mihomo secret 从配置读出后只放在内存里
+（HTTP header），绝不打印、不落盘、不进 argv。
 
-Usage:
-  net-verify            human-readable output; exit 1 if any check fails
-  net-verify --quiet    no output, exit code only; failures go to the journal (logger -t net-verify)
+用法:
+  net-verify            人类可读输出；任一 FAIL 退出码 1
+  net-verify --quiet    不输出，只给退出码；失败时写 journal（logger -t net-verify）
   net-verify --help
 
-Environment:
-  NET_VERIFY_MIHOMO_CONF   mihomo config path (default /etc/mihomo/config.yaml)
-  NET_VERIFY_API           external-controller (default from config, fallback 127.0.0.1:9990)
-  NET_VERIFY_FEDORA_VER    Fedora version used for repomd.xml (default read from /etc/os-release)
+环境变量:
+  NET_VERIFY_MIHOMO_CONF   mihomo 配置路径（默认 /etc/mihomo/config.yaml）
+  NET_VERIFY_API           external-controller（默认从配置读，兜底 127.0.0.1:9990）
+  NET_VERIFY_FEDORA_VER    repomd.xml 用的 Fedora 版本（默认读 /etc/os-release）
 """
 
 import json
@@ -31,9 +30,7 @@ import urllib.request
 TIMEOUT = 5
 TUN_IP = "198.18.0.1"
 SERVICE = "mihomo"
-# Proxy group names come from the user's mihomo config, so they are data, not prose:
-# keep their exact non-ASCII spelling, written as escapes for a pure-ASCII source file.
-SELECTORS = ("\U0001F4E6 \u5927\u6D41\u91CF\u4E0B\u8F7D", "\U0001F680 \u8282\u70B9\u9009\u62E9")
+SELECTORS = ("📦 大流量下载", "🚀 节点选择")
 DNS_HOSTS = (
     "mirrors.aliyun.com",
     "mirrors.ustc.edu.cn",
@@ -78,7 +75,7 @@ def fedora_ver():
 
 
 def mihomo_conf():
-    """Return (controller, token); the token goes only to the caller and is never logged."""
+    """返回 (controller, token)；token 只返回给调用方，不写日志。"""
     path = os.environ.get("NET_VERIFY_MIHOMO_CONF", "/etc/mihomo/config.yaml")
     controller, token = "", ""
     try:
@@ -93,7 +90,7 @@ def mihomo_conf():
                 if key == "external-controller":
                     controller = val
                 elif key == "sec" + "ret":
-                    token = val  # memory only
+                    token = val  # 只在内存传递
     except OSError as e:
         return "", "", f"{path}: {e.strerror}"
     if not controller:
@@ -112,12 +109,12 @@ def check_tun(c):
             capture_output=True, text=True, timeout=TIMEOUT,
         ).stdout
     except (OSError, subprocess.SubprocessError) as e:
-        return c.add("TUN " + TUN_IP, False, f"ip command failed: {e}")
+        return c.add("TUN " + TUN_IP, False, f"ip 命令失败: {e}")
     for line in out.splitlines():
         fields = line.split()
         if any(t == TUN_IP or t.startswith(TUN_IP + "/") for t in fields):
             return c.add("TUN " + TUN_IP, True, fields[0])
-    return c.add("TUN " + TUN_IP, False, "no interface carries this address")
+    return c.add("TUN " + TUN_IP, False, "未找到承载该地址的接口")
 
 
 def check_service(c):
@@ -128,7 +125,7 @@ def check_service(c):
         )
         state = p.stdout.strip() or p.stderr.strip()
     except (OSError, subprocess.SubprocessError) as e:
-        return c.add(SERVICE + ".service", False, f"systemctl failed: {e}")
+        return c.add(SERVICE + ".service", False, f"systemctl 失败: {e}")
     return c.add(SERVICE + ".service", p.returncode == 0 and state == "active", state)
 
 
@@ -151,12 +148,12 @@ def check_selectors(c):
         path = "/proxies/" + urllib.parse.quote(name, safe="")
         try:
             data = api_get(controller, token, path)
-            now = data.get("now") or "(none)"
-            ok = bool(now and now != "(none)")
+            now = data.get("now") or "(空)"
+            ok = bool(now and now != "(空)")
             c.add(name, ok, f"{now}  [api {controller}]")
         except urllib.error.HTTPError as e:
             c.add(name, False, f"HTTP {e.code}")
-        except Exception as e:  # noqa: BLE001 — record any network error as a failure
+        except Exception as e:  # noqa: BLE001 — 网络异常统一记失败
             c.add(name, False, f"{type(e).__name__}: {getattr(e, 'reason', e)}")
 
 
@@ -221,7 +218,7 @@ def main(argv):
         return 0
     for a in argv:
         if a not in ("--quiet", "-q"):
-            print(f"unknown argument: {a} (try --help)", file=sys.stderr)
+            print(f"未知参数: {a}（试试 --help）", file=sys.stderr)
             return 2
 
     c = Checker()
@@ -238,7 +235,7 @@ def main(argv):
             print(f"{'PASS' if ok else 'FAIL'}  {name}{' ' * (width - disp_width(name))}  {detail}")
         print()
         if c.failures:
-            print(f"RESULT: FAIL ({len(c.failures)} checks)")
+            print(f"RESULT: FAIL ({len(c.failures)} 项)")
         else:
             print("RESULT: PASS")
     elif c.failures:

@@ -1,20 +1,19 @@
 #!/bin/bash
-# Write a file into /sdcard and trigger a media scan automatically (atomic end to end)
+# 把文件写入 /sdcard 并自动触发媒体库扫描（原子闭环）
 #
-# Usage:
-#   sdcard-put <local-file> <dst>       dst ending in / or an existing directory receives the file
-#   sdcard-put - <dst-file>             read content from stdin
-#   Examples:
+# 用法:
+#   sdcard-put <本地文件> <目标>        目标以 / 结尾或已是目录时拷进去
+#   sdcard-put - <目标文件>             从 stdin 读入
+#   例:
 #     sdcard-put ./a.jpg /sdcard/DCIM/Camera/
 #     sdcard-put ./a.jpg /sdcard/Download/a.jpg
 #     echo hi | sdcard-put - /sdcard/Download/note.txt
 #
-# Background: inside the container /sdcard is a bind mount of /data/media/0 (bypassing FUSE),
-# so writes do not notify MediaProvider. Re-executes itself via sg when the process lacks
-# the media_rw group.
+# 背景: 容器内 /sdcard 是 bind 的 /data/media/0（绕过 FUSE），写入不通知 MediaProvider。
+# 当前进程没有 media_rw 组时自动用 sg 重入。
 set -eu
 
-# Self-heal by re-executing when gid 1023 is missing
+# 无 gid 1023 时自愈重入
 if ! id -G | tr ' ' '\n' | grep -qx 1023; then
   args=$(printf '%q ' "$0" "$@")
   exec sg media_rw -c "$args"
@@ -26,16 +25,16 @@ usage() { echo "usage: sdcard-put <src> <dst> | sdcard-put - <dst>" >&2; exit 2;
 src="$1"; dst="$2"
 case "$dst" in
   /sdcard/*|/storage/emulated/0/*) ;;
-  *) echo "destination must be under /sdcard or /storage/emulated/0: $dst" >&2; exit 2 ;;
+  *) echo "目标必须在 /sdcard 或 /storage/emulated/0 下: $dst" >&2; exit 2 ;;
 esac
 if [ "$src" != "-" ] && [ ! -e "$src" ]; then
-  echo "source not found: $src" >&2; exit 2
+  echo "源不存在: $src" >&2; exit 2
 fi
 [ "$src" = "-" ] && [ "$dst" = "/" ] && usage
 
-# Append the file name when the destination is a directory (or ends with /)
+# 目标是目录（或以 / 结尾）时拼上文件名
 if [ "${dst%/}" != "$dst" ] || [ -d "$dst" ]; then
-  [ "$src" = "-" ] && { echo "writing from stdin requires a full destination file path" >&2; exit 2; }
+  [ "$src" = "-" ] && { echo "从 stdin 写入时目标必须是完整文件路径" >&2; exit 2; }
   dst="${dst%/}/$(basename "$src")"
 fi
 
@@ -47,5 +46,5 @@ else
 fi
 echo "wrote $dst"
 
-# Media scan (mandatory for any write)
-sdcard-scan "$dst" || echo "warning: sdcard-scan failed, the media store may not see this file" >&2
+# 媒体库扫描（写入类操作必须做）
+sdcard-scan "$dst" || echo "警告: sdcard-scan 失败，媒体库可能看不到该文件" >&2

@@ -1,22 +1,20 @@
 #!/usr/bin/env python3
-"""sess — a persistent remote shell session for agents.
+"""sess —— 给 agent 用的常驻远端 shell 会话。
 
-Why: every `ssh host cmd` pays for starting a remote shell process. On Linux that is 15ms
-(ControlMaster already removes the handshake), on Windows 380ms (pwsh startup). A persistent
-session pays that cost once, then each command costs ≈ 20ms, and cd / environment variables /
-function definitions persist across commands.
+为什么：每次 `ssh host cmd` 都要付一次「远端起 shell 进程」的钱。Linux 上那是 15ms
+（已有 ControlMaster，握手都省了），Windows 上是 380ms（pwsh 启动）。常驻会话把
+这笔钱只付一次，之后每条命令 ≈ 20ms，而且 cd / 环境变量 / 函数定义跨命令保留。
 
-Usage:
-    sess run <host> '<command>'     # run in the persistent session (starts it automatically)
-    sess run --new <host> '<command>'  # rebuild the session first, then run
-    sess list                    # list sessions
-    sess stop [<host>]           # close sessions (omit host = all)
-    sess kind <host>             # show the remote type (posix / windows)
+用法：
+    sess run <host> '<命令>'     # 在常驻会话里执行（自动启动会话）
+    sess run --new <host> '<命令>'  # 先重建会话再执行
+    sess list                    # 列出会话
+    sess stop [<host>]           # 关闭会话（省略=全部）
+    sess kind <host>             # 查看远端类型（posix / windows）
 
-Protocol: a local keeper (background process) holds `ssh -T`; the remote loop reads
-`<token>:<base64 script>` lines from stdin and appends `\\n__END__<token>:<exit code>\\n` to the
-output. Scripts are always base64: neither side parses quotes. Framing relies entirely on the
-random token sentinel.
+协议：本地 keeper（后台进程）持有 `ssh -T`，远端 loop 从 stdin 按行读
+`<token>:<base64 脚本>`，执行后在输出末尾写 `\\n__END__<token>:<退出码>\\n`。
+脚本一律 base64，远端本地都不做引号解析；输出的分帧全靠随机 token 哨兵。
 """
 import base64
 import errno
@@ -33,11 +31,11 @@ import time
 
 HOME = os.path.expanduser("~")
 CACHE = os.path.join(HOME, ".cache", "sess")
-IDLE_TIMEOUT = 1800        # reclaim after 30 minutes idle
-READY_TIMEOUT = 60         # remote shell ready timeout
+IDLE_TIMEOUT = 1800        # 空闲 30 分钟自动回收
+READY_TIMEOUT = 60         # 远端 shell 就绪超时
 TRAILER = b"\x00SESS_RC:"
 
-# ---------------------------------------------------------------- remote loop
+# ---------------------------------------------------------------- 远端 loop
 
 POSIX_LOOP = (
     'while IFS= read -r __sess_line; do '
@@ -67,8 +65,8 @@ while ($true) {
     $global:LASTEXITCODE = 0
     try {
         $src = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
-        # Key: $? must be captured after the user code, inside the same scriptblock,
-        # otherwise after dot-sourcing returns $? reflects only the dot-source itself (always True).
+        # 关键：$? 必须在「用户代码之后、同一 scriptblock 内」取值，
+        # 否则点源返回后 $? 只反映 dot-source 本身（恒为 True）。
         $src = $src + "`n" + '$global:__sessOk = $?; $global:__sessCode = $LASTEXITCODE'
         . ([scriptblock]::Create($src))
         if (-not $global:__sessOk) {
@@ -80,14 +78,14 @@ while ($true) {
     }
     [Console]::Out.Write("`n__END__" + $tok + ":" + $code + "`n")
     [Console]::Out.Flush()
-    # stderr gets a sentinel too: the two pipes arrive in no fixed order, the keeper aligns on both
+    # stderr 也要发一份哨兵：两条管道到达顺序不确定，keeper 靠双哨兵对齐
     [Console]::Error.Write("`n__END__" + $tok + ":" + $code + "`n")
     [Console]::Error.Flush()
 }
 '''
 
 
-PROTO = ".v3"   # protocol version: bump this when the frame format changes; old keeper sockets stop matching
+PROTO = ".v3"   # 协议版本：升级帧格式时改这里，旧 keeper 的 socket 自然失效
 
 
 def paths(host):
@@ -103,11 +101,10 @@ def ensure_cache():
 # ---------------------------------------------------------------- 探测
 
 def detect_kind(host):
-    """Whether the remote is a POSIX shell or PowerShell. Cache only on success.
+    """远端是 POSIX shell 还是 PowerShell。探测成功才缓存。
 
-    A connect failure must not be treated as windows: that would cache a wrong
-    conclusion and keep poking a Linux box with the pwsh protocol. So a failed probe
-    reports an error and writes nothing.
+    不能把「连不上」当成 windows：那样会缓存一个错误结论，之后一直用 pwsh
+    协议去戳一台 Linux 机。所以探测失败就直接报错、不落盘。
     """
     _, _, kind_file, _ = paths(host)
     if os.path.exists(kind_file):
@@ -120,24 +117,24 @@ def detect_kind(host):
     try:
         r = probe("uname -s")
     except Exception as e:
-        raise SystemExit("sess: failed to probe %s (%r)" % (host, e))
+        raise SystemExit("sess: 探测 %s 失败（%r）" % (host, e))
     out = r.stdout
     if r.returncode == 0 and any(x in out for x in (b"Linux", b"Darwin", b"BSD")):
         kind = "posix"
     elif any(x in out for x in (b"MINGW", b"MSYS", b"CYGWIN")):
         kind = "windows"
     else:
-        # probe PowerShell once more; if even echo cannot run it is a connection-level problem
+        # 再探一次 PowerShell 特征；连 echo 都跑不动说明是连接层问题
         try:
             r2 = probe('"$($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor)"')
         except Exception as e:
-            raise SystemExit("sess: failed to probe %s (%r)" % (host, e))
+            raise SystemExit("sess: 探测 %s 失败（%r）" % (host, e))
         if r2.returncode == 0 and r2.stdout.strip()[:1].isdigit():
             kind = "windows"
         else:
             err = (r.stderr or r2.stderr or b"").decode("utf-8", "replace").strip()
-            raise SystemExit("sess: cannot determine the type of %s (ssh rc=%d): %s"
-                             % (host, r.returncode, err.splitlines()[-1] if err else "no output"))
+            raise SystemExit("sess: 无法判断 %s 的类型（ssh rc=%d）：%s"
+                             % (host, r.returncode, err.splitlines()[-1] if err else "无输出"))
     with open(kind_file, "w") as f:
         f.write(kind + "\n")
     return kind
@@ -147,16 +144,15 @@ def shquote(s):
     return "'" + s.replace("'", "'\\''") + "'"
 
 
-# A persistent keeper must notice a dead link (half-open TCP after laptop sleep / network change):
-# without keepalive the ssh child never exits, the keeper becomes a zombie, the socket still exists
-# and commands sent into it are never answered.
+# 持久的 keeper 必须能感知链路死亡（笔记本休眠/换网后 TCP 半开）：
+# 没有保活时 ssh 子进程永远不退出，keeper 变成僵尸，socket 还在、命令发进去没人接。
 KEEPALIVE = ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
              "-o", "TCPKeepAlive=yes"]
 
 
 def ssh_command(host, kind):
     if kind == "posix":
-        # Key: the remote login shell may be zsh/sh, so always force bash (LLM knowledge defaults to bash)
+        # 关键：远端登录 shell 可能是 zsh/sh，一律强制落 bash（LLM 的知识默认是 bash）
         loop = shquote(POSIX_LOOP)
         boot = ("if command -v bash >/dev/null 2>&1; then exec bash --noprofile --norc -c %s; "
                 "else exec sh -c %s; fi" % (loop, loop))
@@ -180,7 +176,7 @@ class Keeper:
         self.lock = threading.Lock()
         self.buflock = threading.Lock()
         self.proc = None
-        self.q = None            # queue of (kind, bytes) for the current command
+        self.q = None            # 当前命令的 (kind, bytes) 队列
         self.buf = b""
         self.dead = False
         self.last_used = time.time()
@@ -198,7 +194,7 @@ class Keeper:
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, bufsize=0)
         self.reset()
-        # POSIX bash reads stdin immediately, no READY handshake; pwsh has to print __READY__ first
+        # POSIX 的 bash 立刻就在读 stdin，没有 READY 握手；pwsh 要等它打印 __READY__
         ready = [self.kind == "posix"]
         ev = threading.Event()
         if ready[0]:
@@ -245,12 +241,12 @@ class Keeper:
 
         if self.kind == "windows":
             if not ev.wait(READY_TIMEOUT) or not ready[0]:
-                raise RuntimeError("remote session not ready: %s" % self.host)
+                raise RuntimeError("远端会话未就绪: %s" % self.host)
         else:
-            # POSIX: confirm ssh did not fail immediately (bash already reads stdin)
+            # POSIX：确认 ssh 没有立刻失败（bash 已在读 stdin）
             time.sleep(0.15)
             if self.proc.poll() is not None:
-                raise RuntimeError("remote session exited immediately: %s" % self.host)
+                raise RuntimeError("远端会话立刻退出: %s" % self.host)
 
     def reset(self):
         with self.buflock:
@@ -260,10 +256,9 @@ class Keeper:
             self.rc = 0
 
     def feed(self, stream, chunk):
-        """Look for the sentinel per stream: the remote writes one to stdout and one to stderr,
-        and the command is done only when both arrive.
+        """按流分别找哨兵：远端在 stdout/stderr 各写一份，两路都到齐才算命令结束。
 
-        This does not depend on pipe ordering (the earlier occasional stderr loss came from it).
+        这样不依赖两条管道的到达顺序（早前 stderr 偶发丢就是因为顺序不定）。
         """
         with self.buflock:
             q = self.q
@@ -280,7 +275,7 @@ class Keeper:
                 self.bufs[stream] = buf
                 return
             out = buf[:idx]
-            # the remote sends "\n__END__tok:rc\n"; drop the newline before the sentinel so output bytes stay exact
+            # 远端发的是 "\n__END__tok:rc\n"，把哨兵前那一个换行去掉，保证输出字节不变形
             if out.endswith(b"\r\n"):
                 out = out[:-2]
             elif out.endswith(b"\n"):

@@ -1,13 +1,13 @@
 #!/bin/sh
-# rshc — shorthand for `rsh -C`: explicitly enter a droidspaces container
+# rshc —— `rsh -C` 的简写：显式进 droidspaces 容器
 #
-# Usage:
-#   rshc <host> [command...]        # same as rsh -C <host> [command...]
-#   rshc -f <host> <file|->         # feed a local script to bash inside the container
-#   rshc <host>                     # interactive (bash -l inside the container)
-#   rshc -c '<container>' <host>    # name the container (overrides the mapping)
+# 用法：
+#   rshc <host> [命令...]        # 等价于 rsh -C <host> [命令...]
+#   rshc -f <host> <file|->      # 把本地脚本喂给容器内的 bash
+#   rshc <host>                  # 交互（容器内 bash -l）
+#   rshc -c '<容器名>' <host>    # 指定容器（优先于映射）
 #
-# Other options (-n/-s/-R/-H etc.) pass through to rsh unchanged; --sess is incompatible with the container wrapper (exit 2).
+# 其余选项（-n/-s/-R/-H 等）原样透传给 rsh；--sess 与容器包装不兼容（exit 2）。
 set -u
 
 self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
