@@ -24,6 +24,16 @@
 
 `androidctl` / `apkcap` / `capdb` 是独立仓库，不在本仓。第三方工具（pnpm/uv/nmap 等）也不收。
 
+## MCP server
+
+`mcp/<name>/server.py` 存放 MCP server（纯 Python 3 标准库、stdio JSON-RPC）；**不进 `~/.local/bin`**，也不由 `install.sh` 安装，客户端配置里直接写 `python3 <repo>/mcp/<name>/server.py`。
+
+| server | 工具 | 依赖 |
+|---|---|---|
+| `mcp/sdcard` | `sdcard_info`、`sdcard_scan`、`sdcard_put`、`sdcard_rm` | `bin/sdcard-scan`、`bin/sdcard-put`、`bin/sdcard-rm` |
+
+注册（三端各一行，路径按本机）：opencode 在 `~/.config/opencode/opencode.json` 写 `mcp.sdcard`；Claude Code 用 `claude mcp add --scope user sdcard -- python3 <server.py>`（落在 `~/.claude.json`）；DSH 在 `~/.dsh/profiles/web/cordis.patch.yml` 写 `mcp-sdcard`。
+
 ## 安装
 
 ```sh

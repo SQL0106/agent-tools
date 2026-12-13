@@ -1,0 +1,31 @@
+#!/bin/bash
+# 删除 /sdcard 下的文件/目录（-r 递归）
+#
+# 用法:
+#   sdcard-rm <path>...
+#   sdcard-rm -r <dir>
+#
+# 注意: 媒体库不会因为删除而移除记录，会留指向空文件的幽灵条目（无害）。
+#       唯一的清理办法是别留，或后续由系统自行回收。
+set -eu
+
+if ! id -G | tr ' ' '\n' | grep -qx 1023; then
+  args=$(printf '%q ' "$0" "$@")
+  exec sg media_rw -c "$args"
+fi
+
+[ $# -gt 0 ] || { echo "usage: sdcard-rm [-r] <path>..." >&2; exit 2; }
+
+for p in "$@"; do
+  case "$p" in
+    -r|-rf|-fr) continue ;;
+  esac
+  case "$p" in
+    /sdcard/*|/storage/emulated/0/*) ;;
+    *) echo "拒绝删除 /sdcard 之外的路径: $p" >&2; exit 2 ;;
+  esac
+done
+
+rm "$@"
+echo "removed: $*"
+echo "提示: 媒体库记录不会自动移除，可能残留幽灵条目" >&2
