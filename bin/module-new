@@ -1,12 +1,13 @@
 #!/bin/bash
-# module-new — 从 lsp-module-template 生成 libxposed API 102 模块骨架（唯一来源）。
+# module-new — scaffold a libxposed API 102 module from lsp-module-template (single source).
 #
-# 为什么单一来源：
-#   模板仓库 SQL0106/lsp-module-template 把「API 102 骨架 + 热重载 + aapt/d8 构建 +
-#   三个 workflow + 6 项产物闸门」收在一棵树里，且 CI 实际出过包。
+# Why a single source:
+#   The template repo SQL0106/lsp-module-template keeps "API 102 skeleton + hot reload +
+#   aapt/d8 build + three workflows + six artifact gates" in one tree, and CI has
+#   actually shipped APKs from it.
 #
-# 用法:
-#   module-new <目标目录> [--package <pkg>] [--name <显示名>] [--force]
+# Usage:
+#   module-new <target-dir> [--package <pkg>] [--name <label>] [--force]
 #   module-new --help
 set -u
 
@@ -17,49 +18,49 @@ CLONE_HINT="gh repo clone $TEMPLATE_REPO ~/projects/lsp-module-template"
 
 usage() {
     cat <<EOF
-module-new — 生成 libxposed API 102 模块骨架（含 autoHotReload 热重载）
+module-new — scaffold a libxposed API 102 module (with autoHotReload hot reload)
 
-用法:
-  module-new <目标目录> [选项]
+Usage:
+  module-new <target-dir> [options]
   module-new --help
 
-选项:
-  --package <pkg>   模块包名（默认 io.github.<owner>.<名字去非字母数字>）
-  --name <显示名>   android:label / 产物名（默认 = 目录名；产物名取其 slug）
-  --force           目标目录已存在时先删掉再生成
-  -h, --help        打印本帮助
+Options:
+  --package <pkg>   module package name (default io.github.<owner>.<name without non-alphanumerics>)
+  --name <label>    android:label / artifact name (default = directory name; artifact uses its slug)
+  --force           delete an existing target directory before scaffolding
+  -h, --help        print this help
 
-唯一来源:
-  $TEMPLATE（$TEMPLATE_REPO，分支 main）
-  整棵树原样复制：src/ module/ res/ libs/ tools/ docs/ .github/workflows/{build,release,warm-cache}.yml
+Single source:
+  $TEMPLATE ($TEMPLATE_REPO, branch main)
+  Whole tree copied verbatim: src/ module/ res/ libs/ tools/ docs/ .github/workflows/{build,release,warm-cache}.yml
   build.sh AndroidManifest.xml README.md .gitignore
-  排除 .git/、build/、*.apk、*.keystore。
-  模板目录不存在时报错退出 2，并提示：$CLONE_HINT
+  Excluded: .git/, build/, *.apk, *.keystore.
+  Missing template directory exits 2 with the hint: $CLONE_HINT
 
-机械替换清单（只改这些字符串，其余原样复制）:
-  1. com.example.lspmodule        -> <包名>        （AndroidManifest package=、README 示例）
-  2. src/com/example/lspmodule   -> src/<包名路径>（目录跟着改名）
-  3. com.example.lspmodule.HookEntry -> <包名>.HookEntry（java_init.list 入口类）
-  4. lsp-module-template         -> <名字 slug>   （产物 APK 名、artifact 名、README 标题）
-  5. LSP Module Template         -> <--name>      （strings app_name、README 标题/表格）
-  6. LspTemplate                 -> <名字 CamelCase>（日志 TAG）
-  7. lspmodule                   -> <名字去连字符>（keystore 名/alias、cache key、dname）
+Mechanical replacements (only these strings change; everything else is copied verbatim):
+  1. com.example.lspmodule        -> <pkg>         (AndroidManifest package=, README examples)
+  2. src/com/example/lspmodule   -> src/<pkg path> (directory is renamed too)
+  3. com.example.lspmodule.HookEntry -> <pkg>.HookEntry (java_init.list entry class)
+  4. lsp-module-template         -> <name slug>    (artifact APK name, artifact name, README title)
+  5. LSP Module Template         -> <--name>       (strings app_name, README title/table)
+  6. LspTemplate                 -> <name CamelCase> (log TAG)
+  7. lspmodule                   -> <name without hyphens> (keystore name/alias, cache key, dname)
 
-不替换（必须人工改，输出里会点名）:
-  com.example.targetapp / TARGET_PKG / TARGET_CLASS / TARGET_METHOD —— 目标应用，不猜
-  AndroidManifest 的 versionCode/versionName
+Not replaced (must be edited by hand; called out in the output):
+  com.example.targetapp / TARGET_PKG / TARGET_CLASS / TARGET_METHOD — the target app, never guessed
+  versionCode/versionName in AndroidManifest
 
-复制后必做的 4 条 grep:
-  1. grep -rn 'com.example.lspmodule' .                 # 必须无输出（模块身份已清零）
-  2. grep -n  'autoHotReload' module/META-INF/xposed/module.prop   # 必须 =true
-  3. cat module/META-INF/xposed/java_init.list          # 必须 = <包名>.HookEntry
-  4. grep -rn 'TARGET_PKG\|TARGET_CLASS\|TARGET_METHOD' src         # 改成真实目标，scope.list 同步
+Four greps to run after scaffolding:
+  1. grep -rn 'com.example.lspmodule' .                 # must be empty (module identity cleared)
+  2. grep -n  'autoHotReload' module/META-INF/xposed/module.prop   # must be =true
+  3. cat module/META-INF/xposed/java_init.list          # must be <pkg>.HookEntry
+  4. grep -rn 'TARGET_PKG\|TARGET_CLASS\|TARGET_METHOD' src   # set the real target, sync scope.list
 
-构建流程一句话:
-  git push -> GitHub Actions build.yml（build.sh -> tools/verify-api.sh 闸门 -> artifact）
-  -> gh run download 取 APK -> pm install -r 安装；启用由用户本人在管理器里做。
+Build flow in one line:
+  git push -> GitHub Actions build.yml (build.sh -> tools/verify-api.sh gate -> artifact)
+  -> gh run download the APK -> pm install -r; enabling it is done by the user in the manager.
 
-环境变量: MODULE_NEW_TEMPLATE / MODULE_NEW_OWNER
+Environment: MODULE_NEW_TEMPLATE / MODULE_NEW_OWNER
 EOF
 }
 
@@ -70,14 +71,14 @@ FORCE=0
 while [ $# -gt 0 ]; do
     case $1 in
         -h|--help) usage; exit 0 ;;
-        --package) [ $# -ge 2 ] || { echo "module-new: --package 需要一个值" >&2; exit 2; }; PKG=$2; shift 2 ;;
+        --package) [ $# -ge 2 ] || { echo "module-new: --package requires a value" >&2; exit 2; }; PKG=$2; shift 2 ;;
         --package=*) PKG=${1#*=}; shift ;;
-        --name) [ $# -ge 2 ] || { echo "module-new: --name 需要一个值" >&2; exit 2; }; NAME=$2; shift 2 ;;
+        --name) [ $# -ge 2 ] || { echo "module-new: --name requires a value" >&2; exit 2; }; NAME=$2; shift 2 ;;
         --name=*) NAME=${1#*=}; shift ;;
         --force) FORCE=1; shift ;;
         --) shift; [ $# -gt 0 ] && { TARGET=$1; shift; } ;;
-        -*) echo "module-new: 未知选项 $1" >&2; usage >&2; exit 2 ;;
-        *) if [ -z "$TARGET" ]; then TARGET=$1; shift; else echo "module-new: 多余参数 $1" >&2; exit 2; fi ;;
+        -*) echo "module-new: unknown option $1" >&2; usage >&2; exit 2 ;;
+        *) if [ -z "$TARGET" ]; then TARGET=$1; shift; else echo "module-new: unexpected argument $1" >&2; exit 2; fi ;;
     esac
 done
 
@@ -88,73 +89,74 @@ fi
 
 while [ "${TARGET%/}" != "$TARGET" ] && [ "$TARGET" != "/" ]; do TARGET=${TARGET%/}; done
 DIRNAME=$(basename -- "$TARGET")
-[ -n "$DIRNAME" ] && [ "$DIRNAME" != "/" ] || { echo "module-new: 目标目录名无效: $TARGET" >&2; exit 2; }
+[ -n "$DIRNAME" ] && [ "$DIRNAME" != "/" ] || { echo "module-new: invalid target directory name: $TARGET" >&2; exit 2; }
 printf '%s' "$DIRNAME" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]*$' \
-    || { echo "module-new: 目录名 '$DIRNAME' 不能直接用作路径/仓库名，请改成字母数字._- 组合" >&2; exit 2; }
+    || { echo "module-new: directory name '$DIRNAME' cannot be used as a path/repo name; use letters, digits, ._-" >&2; exit 2; }
 
-# 显示名 -> 产物名（slug：小写、非字母数字压成连字符）。给了 --name 就按 --name 取，
-# 这样 `--name "Demo Hook"` 的产物是 demo-hook-<ver>.apk，而不是目录名。
+# Label -> artifact name (slug: lowercase, non-alphanumerics collapsed to hyphens). With --name
+# the artifact derives from --name, so `--name "Demo Hook"` yields demo-hook-<ver>.apk
+# instead of the directory name.
 NAME=${NAME:-$DIRNAME}
 SLUG=$(printf '%s' "$NAME" | tr '[:upper:]' '[:lower:]' \
     | sed -e 's/[^a-z0-9][^a-z0-9]*/-/g' -e 's/^-//' -e 's/-$//')
-[ -n "$SLUG" ] || { echo "module-new: 显示名 '$NAME' 里没有可用作产物名的字母数字" >&2; exit 2; }
+[ -n "$SLUG" ] || { echo "module-new: label '$NAME' has no alphanumerics usable in an artifact name" >&2; exit 2; }
 IDENT=$(printf '%s' "$SLUG" | tr -d '-')
-[ -n "$IDENT" ] || { echo "module-new: 无法从 '$NAME' 推出去连字符标识符，请用 --package/--name" >&2; exit 2; }
+[ -n "$IDENT" ] || { echo "module-new: cannot derive a hyphen-free identifier from '$NAME'; use --package/--name" >&2; exit 2; }
 TAG=$(printf '%s' "$NAME" | tr -c 'A-Za-z0-9\n' ' ' \
     | awk '{for (i = 1; i <= NF; i++) printf "%s%s", toupper(substr($i, 1, 1)), substr($i, 2)}')
 [ -n "$TAG" ] || TAG=$IDENT
 [ -n "$PKG" ] || PKG="io.github.${OWNER}.${IDENT}"
 printf '%s' "$PKG" | grep -qE '^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$' \
-    || { echo "module-new: 包名不合法: $PKG（需 a.b.c 形式）" >&2; exit 2; }
+    || { echo "module-new: invalid package name: $PKG (expected a.b.c form)" >&2; exit 2; }
 
 PKG_PATH=$(printf '%s' "$PKG" | tr '.' '/')
 
 if [ ! -d "$TEMPLATE" ]; then
-    echo "module-new: 模板目录不存在: $TEMPLATE" >&2
-    echo "module-new: 先克隆唯一模板仓库：" >&2
+    echo "module-new: template directory not found: $TEMPLATE" >&2
+    echo "module-new: clone the single template repo first:" >&2
     echo "  $CLONE_HINT" >&2
     exit 2
 fi
 
-command -v python3 >/dev/null 2>&1 || { echo "module-new: 需要 python3 做字面替换" >&2; exit 2; }
-command -v tar >/dev/null 2>&1 || { echo "module-new: 需要 tar 复制模板" >&2; exit 2; }
+command -v python3 >/dev/null 2>&1 || { echo "module-new: python3 is required for literal replacement" >&2; exit 2; }
+command -v tar >/dev/null 2>&1 || { echo "module-new: tar is required to copy the template" >&2; exit 2; }
 
 TABS=$(cd "$TEMPLATE" && pwd -P)
 TBASE=$(cd "$(dirname -- "$TARGET")" 2>/dev/null && pwd -P || true)
 if [ -n "$TBASE" ]; then TABS_TARGET="$TBASE/$(basename -- "$TARGET")"; else TABS_TARGET=$TARGET; fi
 case $TABS_TARGET in
-    /|"$HOME") echo "module-new: 拒绝以 $TABS_TARGET 为目标" >&2; exit 2 ;;
-    "$TABS"|"$TABS"/*) echo "module-new: 目标不能放在模板仓库内部" >&2; exit 2 ;;
+    /|"$HOME") echo "module-new: refusing to use $TABS_TARGET as the target" >&2; exit 2 ;;
+    "$TABS"|"$TABS"/*) echo "module-new: target must not live inside the template repo" >&2; exit 2 ;;
 esac
 
 if [ -e "$TARGET" ]; then
     if [ "$FORCE" != 1 ]; then
-        echo "module-new: 目标已存在: $TARGET（要覆盖请加 --force）" >&2
+        echo "module-new: target already exists: $TARGET (use --force to overwrite)" >&2
         exit 2
     fi
     case $TABS_TARGET in
-        /|"$HOME"|"$TABS") echo "module-new: --force 也拒绝删除 $TABS_TARGET" >&2; exit 2 ;;
+        /|"$HOME"|"$TABS") echo "module-new: --force still refuses to delete $TABS_TARGET" >&2; exit 2 ;;
     esac
-    echo "module-new: --force，删除已存在的 $TARGET"
+    echo "module-new: --force, deleting existing $TARGET"
     rm -rf -- "$TARGET"
 fi
 
-TMPD=$(mktemp -d "${TMPDIR:-/tmp}/module-new.XXXXXX") || { echo "module-new: mktemp 失败" >&2; exit 2; }
+TMPD=$(mktemp -d "${TMPDIR:-/tmp}/module-new.XXXXXX") || { echo "module-new: mktemp failed" >&2; exit 2; }
 trap 'rm -rf "$TMPD"' EXIT INT TERM
 EXPECTED="$TMPD/expected"
 
-# 复制整棵树：有 git 就取 HEAD 快照（不会带脏工作区/未跟踪产物）；
-# 否则按目录复制并排除生成物。两者都排除 .git/、build/、*.apk、*.keystore。
+# Copy the whole tree: with git, take a HEAD snapshot (no dirty worktree/untracked artifacts);
+# otherwise copy the directory and exclude generated files. Both skip .git/, build/, *.apk, *.keystore.
 copy_tree() {
     local root=$1
     if [ -d "$TEMPLATE/.git" ]; then
         git -C "$TEMPLATE" archive HEAD | tar -C "$root" -xf - \
-            || { echo "module-new: git archive 失败（模板 HEAD 不可读？）" >&2; exit 3; }
+            || { echo "module-new: git archive failed (is the template HEAD readable?)" >&2; exit 3; }
     else
         tar -C "$TEMPLATE" -cf - \
             --exclude=./.git --exclude=./build --exclude='*.apk' --exclude='*.keystore' . \
             | tar -C "$root" -xf - \
-            || { echo "module-new: 复制 $TEMPLATE 失败" >&2; exit 3; }
+            || { echo "module-new: failed to copy $TEMPLATE" >&2; exit 3; }
     fi
     rm -rf "$root/.git" "$root/build"
     rm -f "$root"/*.apk "$root"/*.keystore 2>/dev/null || true
@@ -164,7 +166,7 @@ mkdir -p "$TARGET" "$EXPECTED"
 copy_tree "$TARGET"
 copy_tree "$EXPECTED"
 
-# 断言：拿到的是「API 102 + 热重载」骨架，不是残缺/旧版模板
+# Assert: we got the "API 102 + hot reload" skeleton, not a partial/old template
 MISS=""
 [ -f "$TARGET/module/META-INF/xposed/module.prop" ] || MISS="$MISS module.prop"
 grep -q '^autoHotReload=true' "$TARGET/module/META-INF/xposed/module.prop" 2>/dev/null \
@@ -179,12 +181,12 @@ for wf in build release warm-cache; do
     [ -f "$TARGET/.github/workflows/$wf.yml" ] || MISS="$MISS .github/workflows/$wf.yml"
 done
 if [ -n "$MISS" ]; then
-    echo "module-new: 模板不完整，缺:$MISS" >&2
-    echo "（模板仓库 $TEMPLATE 的 HEAD 不是 v1 骨架？先 git pull）" >&2
+    echo "module-new: incomplete template, missing:$MISS" >&2
+    echo "(is $TEMPLATE HEAD not the v1 skeleton? run git pull first)" >&2
     exit 3
 fi
 
-# 源码目录改名（产物树和预期树都改，后者用于 diff 摘要）
+# Rename the source directory (both the artifact tree and the expected tree, the latter for the diff summary)
 relayout() {
     local root=$1 old="src/com/example/lspmodule" new="src/$PKG_PATH"
     [ -d "$root/$old" ] || return 0
@@ -197,15 +199,15 @@ relayout() {
 relayout "$TARGET"
 relayout "$EXPECTED"
 
-echo "module-new: 模板 $TABS (HEAD) -> $TABS_TARGET"
-printf '  包名        %s -> %s\n' 'com.example.lspmodule' "$PKG"
-printf '  入口类      %s -> %s\n' 'com.example.lspmodule.HookEntry' "$PKG.HookEntry"
-printf '  显示名      %s -> %s\n' 'LSP Module Template' "$NAME"
-printf '  产物/标识   %s -> %s（slug %s）\n' 'lsp-module-template' "$SLUG" "$IDENT"
-printf '  日志 TAG    %s -> %s\n' 'LspTemplate' "$TAG"
-printf '  源码路径    src/com/example/lspmodule -> src/%s\n' "$PKG_PATH"
+echo "module-new: template $TABS (HEAD) -> $TABS_TARGET"
+printf '  package      %s -> %s\n' 'com.example.lspmodule' "$PKG"
+printf '  entry class  %s -> %s\n' 'com.example.lspmodule.HookEntry' "$PKG.HookEntry"
+printf '  label        %s -> %s\n' 'LSP Module Template' "$NAME"
+printf '  artifact     %s -> %s (slug %s)\n' 'lsp-module-template' "$SLUG" "$IDENT"
+printf '  log TAG      %s -> %s\n' 'LspTemplate' "$TAG"
+printf '  source path  src/com/example/lspmodule -> src/%s\n' "$PKG_PATH"
 
-# 字面替换（顺序敏感：先整串包名，最后裸标识符）
+# Literal replacement (order matters: full package string first, bare identifier last)
 python3 - "$TARGET" "$PKG" "$PKG_PATH" "$SLUG" "$NAME" "$TAG" "$IDENT" <<'PY'
 import os
 import re
@@ -214,8 +216,8 @@ import xml.sax.saxutils as sx
 
 root, pkg, pkg_path, slug, name, tag, ident = sys.argv[1:8]
 pairs = [
-    # 模板 docs/workflows.md 的「来源与删改」里用 com.example.* 泛指占位；生成项目里改成中性说法
-    ("全部替换为 `lsp-module-template` / `com.example.*`。", "全部替换为本模块的产物名与包名。"),
+    # Note: the template's own docs/workflows.md placeholder sentence is intentionally left as-is
+    # (it is template documentation, not module identity).
     ("com.example.lspmodule", pkg),
     ("com/example/lspmodule", pkg_path),
     ("lsp-module-template", slug),
@@ -249,9 +251,10 @@ for dirpath, dirnames, filenames in os.walk(root):
         for a, b in pairs:
             new = new.replace(a, b)
 
-        # 模块描述不保留目标占位，换成可读骨架描述（app_name 已由 LSP Module Template 换掉）
+        # Module description: replace the target placeholder with a readable skeleton description
+        # (app_name was already replaced from LSP Module Template).
         if os.path.relpath(path, root) == "res/values/strings.xml":
-            desc = "%s：libxposed API 102 模块骨架，待填目标应用（见 scope.list 与 HookEntry 的 TARGET_*）。" % name
+            desc = "%s: libxposed API 102 module skeleton; fill in the target app (see scope.list and TARGET_* in HookEntry)." % name
             new = re.sub(r'(<string name="app_name">).*?(</string>)',
                          lambda m: m.group(1) + sx.escape(name) + m.group(2), new, flags=re.S)
             new = re.sub(r'(<string name="app_desc">).*?(</string>)',
@@ -271,19 +274,19 @@ for dirpath, dirnames, filenames in os.walk(root):
 
 stats.sort(key=lambda s: (-s[1], s[0]))
 if stats:
-    print("== 机械替换结果")
-    print("  文件 %d 个，行 %d 行，出现 %d 处" % (len(stats), total_lines, total_hits))
+    print("== Mechanical replacement summary")
+    print("  files %d, lines %d, occurrences %d" % (len(stats), total_lines, total_hits))
     for rel, changed, hits in stats:
-        print("  %-52s %3d 行 / %3d 处" % (rel, changed, hits))
+        print("  %-52s %3d lines / %3d hits" % (rel, changed, hits))
 else:
-    print("== 机械替换结果：没有文件命中替换清单")
+    print("== Mechanical replacement summary: no file matched the replacement list")
 PY
 
-# 与「只改名、不改内容」的预期树做 diff，给人看改了哪些行
+# Diff against an "expected" tree that only had the directory rename, to show which lines changed
 DIFF="$TMPD/diff.txt"
 diff -ru --exclude=.git "$EXPECTED" "$TARGET" > "$DIFF" || true
 echo
-echo "== 与模板的 diff 摘要（预期树只做了目录改名）"
+echo "== Diff summary vs. template (expected tree had directory rename only)"
 if [ -s "$DIFF" ]; then
     awk -v pfx="$EXPECTED/" '
         /^--- /{ if (f != "") printf "%s\t%d\t%d\n", f, add, del; f = $2; if (index(f, pfx) == 1) f = substr(f, length(pfx) + 1); add = 0; del = 0; next }
@@ -296,15 +299,15 @@ if [ -s "$DIFF" ]; then
         $1 == "ONLY" { only = only "\n  " $2; next }
         { files++; printf "  %-52s +%-3d -%-3d\n", $1, $2, $3; a += $2; d += $3 }
         END{
-            printf "  合计: %d 个文件改动, +%d -%d 行\n", files, a, d
-            if (only != "") printf "  仅一边存在:%s\n", only
+            printf "  total: %d files changed, +%d -%d lines\n", files, a, d
+            if (only != "") printf "  only on one side:%s\n", only
         }
     '
 else
-    echo "  （无内容差异）"
+    echo "  (no content differences)"
 fi
 
-# 断言：出货路径无旧模块身份残留
+# Assert: the shipped tree carries no old module identity
 LEFTOVER="$TMPD/leftover.txt"
 : > "$LEFTOVER"
 for bad in 'com.example.lspmodule' 'com/example/lspmodule' 'lsp-module-template' \
@@ -312,39 +315,39 @@ for bad in 'com.example.lspmodule' 'com/example/lspmodule' 'lsp-module-template'
     grep -rIlF --exclude-dir=.git --exclude-dir=__pycache__ -- "$bad" "$TARGET" >> "$LEFTOVER" 2>/dev/null || true
 done
 
-# 结构断言
+# Structural assertions
 STRUCT_MISS=""
 grep -q '^autoHotReload=true' "$TARGET/module/META-INF/xposed/module.prop" 2>/dev/null \
     || STRUCT_MISS="$STRUCT_MISS autoHotReload=true"
 [ "$(tr -d '[:space:]' < "$TARGET/module/META-INF/xposed/java_init.list")" = "$PKG.HookEntry" ] \
     || STRUCT_MISS="$STRUCT_MISS java_init.list=$PKG.HookEntry"
 grep -qF "OUT=\"${SLUG}-\${VER}.apk\"" "$TARGET/build.sh" 2>/dev/null \
-    || STRUCT_MISS="$STRUCT_MISS 产物名 ${SLUG}-\${VER}.apk"
+    || STRUCT_MISS="$STRUCT_MISS artifact ${SLUG}-\${VER}.apk"
 WF_N=$(ls "$TARGET/.github/workflows"/*.yml 2>/dev/null | wc -l)
 [ "$WF_N" -eq 3 ] || STRUCT_MISS="$STRUCT_MISS workflows=$WF_N/3"
-bash -n "$TARGET/build.sh" 2>/dev/null || STRUCT_MISS="$STRUCT_MISS build.sh语法"
+bash -n "$TARGET/build.sh" 2>/dev/null || STRUCT_MISS="$STRUCT_MISS build.sh syntax"
 if [ -n "$STRUCT_MISS" ]; then
     echo
-    echo "== FAIL 生成结果不符合预期:$STRUCT_MISS" >&2
+    echo "== FAIL generated tree does not match expectations:$STRUCT_MISS" >&2
     exit 3
 fi
 
 echo
-echo "== 必须人工改（本工具不猜）"
-echo "  module/META-INF/xposed/scope.list   作用域仍是 com.example.targetapp -> 改成你的宿主包名（一行一个）"
-echo "  src/$PKG_PATH/HookEntry.java       TARGET_PKG / TARGET_CLASS / TARGET_METHOD 仍是 com.example.targetapp 占位"
-echo "  res/values/strings.xml              app_name=$NAME 已设；app_desc 可按需补充"
-echo "  AndroidManifest.xml                 versionCode=1 / versionName=0.1.0，按需重置（versionName 决定产物名）"
-echo "  签名                                首次 CI 生成 $IDENT.keystore 后由 actions/cache 固定；换 key = 卸载重装 = 用户重新启用"
-echo "  README.md                           改名清单/示例仍提到模板名，按需删改"
+echo "== Must edit by hand (this tool does not guess)"
+echo "  module/META-INF/xposed/scope.list   scope is still com.example.targetapp -> set your host package (one per line)"
+echo "  src/$PKG_PATH/HookEntry.java       TARGET_PKG / TARGET_CLASS / TARGET_METHOD are still com.example.targetapp placeholders"
+echo "  res/values/strings.xml              app_name=$NAME is set; adjust app_desc as needed"
+echo "  AndroidManifest.xml                 versionCode=1 / versionName=0.1.0, reset as needed (versionName drives the artifact name)"
+echo "  signing                             first CI run creates $IDENT.keystore, then actions/cache pins it; changing the key = uninstall/reinstall = user must re-enable"
+echo "  README.md                           rename checklist/examples still mention the template name; trim as needed"
 
 if [ -s "$LEFTOVER" ]; then
     echo
-    echo "== FAIL 机械替换后仍残留旧模块身份:"
+    echo "== FAIL old module identity still present after mechanical replacement:"
     sort -u "$LEFTOVER" | sed "s|^$TARGET/|  |"
     exit 3
 fi
 echo
-echo "== 断言: 无旧模块身份残留 / autoHotReload=true / 入口类 / 产物名 / 3 个 workflow OK"
-echo "== 下一步: 1) 改 scope.list 与 TARGET_*  2) grep -rn 'com.example' 清零（README 示例除外）"
-echo "           3) git push 走 build.yml  4) gh run download 取 ${SLUG}-*.apk  5) pm install -r（启用由用户本人做）"
+echo "== Assertions: no old module identity / autoHotReload=true / entry class / artifact name / 3 workflows OK"
+echo "== Next: 1) edit scope.list and TARGET_*  2) clear grep -rn 'com.example' (README examples aside)"
+echo "         3) git push to build.yml  4) gh run download ${SLUG}-*.apk  5) pm install -r (the user enables it)"
