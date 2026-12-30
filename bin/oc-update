@@ -1,28 +1,28 @@
 #!/usr/bin/env bash
-# oc-update.sh — 一键更新 opencode 本体 + 全部插件（跨机通用：aarch64 / x86_64）
+# oc-update.sh — one-shot update of the opencode binary plus all plugins (portable: aarch64 / x86_64)
 #
-# 本体走 opencode v2 的 npm 分发通道（内置 `opencode upgrade` 在代理环境下常超时失败）：
-#   元数据: https://opencode.ai/update/api/latest/cli/npm -> {"version":"2.1.1","metadata":{"package":"@opencode/cli"}}
-#   包    : @opencode/cli-<os>-<arch>（aarch64=linux-arm64，x86_64=linux-x64）
-#   附件  : https://registry.npmjs.org/@opencode/cli-<target>/-/cli-<target>-<ver>.tgz
-#   归档内: package/bin/opencode -> 安装到 ~/.opencode/bin/opencode
+# The binary comes from opencode v2's npm channel (the built-in `opencode upgrade` often times out behind proxies):
+#   metadata: https://opencode.ai/update/api/latest/cli/npm -> {"version":"2.1.1","metadata":{"package":"@opencode/cli"}}
+#   package : @opencode/cli-<os>-<arch> (aarch64=linux-arm64, x86_64=linux-x64)
+#   artifact: https://registry.npmjs.org/@opencode/cli-<target>/-/cli-<target>-<ver>.tgz
+#   archive : package/bin/opencode -> installed to ~/.opencode/bin/opencode
 #
-# 两种安装形态自动识别：
-#   * npm 安装（x86_64 主机：/usr/local/bin/opencode -> ../lib/node_modules/@opencode/cli/bin/opencode.exe）→ --omit=optional 装进 /usr/local/lib（不用 `-g`，见下）
-#   * 独立二进制（ARM64 主机：/usr/local/bin/opencode 是 ~/.opencode/bin 的符号链接）→ 下 tgz 原子替换
-# 升级后会回读 `command -v opencode` 的真实版本：若 PATH 上还有更旧的重复安装，会明确报出来
-# （x86_64 主机踩过：~/.opencode/bin/opencode 2.0.32 排在 PATH 前面，npm 已升到 2.1.1 但命令还是旧的）。
+# Two install layouts are detected automatically:
+#   * npm install (x86_64: /usr/local/bin/opencode -> ../lib/node_modules/@opencode/cli/bin/opencode.exe) -> --omit=optional into /usr/local/lib (no `-g`, see below)
+#   * standalone binary (ARM64: /usr/local/bin/opencode symlinks to ~/.opencode/bin) -> atomic tgz swap
+# After upgrading it re-reads the real version behind `command -v opencode`; older duplicate installs still on PATH are reported
+# (seen on x86_64: ~/.opencode/bin/opencode 2.0.32 came first on PATH, npm had 2.1.1 but the command still ran the old binary).
 #
-# npm 安装只装「首选」平台变体（2026-12-05）：
-#   @opencode/cli 的 optionalDependencies 把全部平台/变体都列上（linux-x64 就有 glibc/musl ×
-#   baseline/普通 4 个），默认安装一次拉 ~1.1G，实际只有 1 个在用。
-#   ⚠️ `npm i -g` 上加 --omit=optional 是**无效**的（npm 10 实测：照样装 4 个变体；arborist 的
-#   shouldOmit 只对 project root 生效，全局树不是 project root）。所以这里不用 `-g`，改用
-#   `npm i --omit=optional --no-save --prefix /usr/local/lib`：落盘布局与全局安装完全一致
-#   （$NPM_GLOBAL_DIR），--omit=optional 生效、只装本体（~270M），还能顺手 prune 掉以前多装的
-#   变体；平台变体由包内 postinstall.mjs 按「平台/arch + AVX2 + musl」挑首选那份下载到临时目录
-#   并硬链成 bin/opencode.exe，首选不可用时按优先级回退（baseline / musl）。
-#   /usr/local/bin/opencode 的符号链接保持有效。独立二进制分支（aarch64）不变。
+# npm installs take only the "preferred" platform variant (2026-12-05):
+#   @opencode/cli lists every platform/variant in optionalDependencies (linux-x64 alone has glibc/musl x
+#   baseline/normal = 4), so a default install pulls ~1.1G while only one is used.
+#   ⚠️ --omit=optional on `npm i -g` has **no effect** (npm 10 still installs all 4 variants; arborist's
+#   shouldOmit only applies to a project root, and the global tree is not one). So instead of `-g` we use
+#   `npm i --omit=optional --no-save --prefix /usr/local/lib`: same on-disk layout as a global install
+#   ($NPM_GLOBAL_DIR), --omit=optional takes effect, only the binary is installed (~270M), and older
+#   variants are pruned; postinstall.mjs picks the preferred variant by platform/arch + AVX2 + musl,
+#   hard-links it as bin/opencode.exe and falls back to baseline/musl when preferred is unavailable.
+#   The /usr/local/bin/opencode symlink stays valid; the standalone binary branch (aarch64) is unchanged.
 set -uo pipefail
 
 case "${1:-}" in
@@ -33,9 +33,9 @@ META_URL="https://opencode.ai/update/api/latest/cli/npm"
 WORK="${OC_UPDATE_WORK:-$HOME/.agent-oc}"
 NPM_GLOBAL_DIR="/usr/local/lib/node_modules/@opencode/cli"
 
-# 安装目标（同一份脚本跨机自适配，可用 OC_BIN 强制指定）：
-#   * ~/.opencode/bin/opencode 存在，或系统里还没有 opencode → 独立二进制（ARM64 主机）
-#   * 否则系统级 /usr/local/bin/opencode 才是生效的那个 → 直接覆盖它（容器 / npm 全局机之外）
+# Install target (one script, self-adapting; OC_BIN overrides):
+#   * ~/.opencode/bin/opencode exists, or no opencode on the system -> standalone binary (ARM64)
+#   * otherwise the system-wide /usr/local/bin/opencode is the live one -> overwrite it (containers / non-npm-global hosts)
 if [ -n "${OC_BIN:-}" ]; then
     BIN="$OC_BIN"
 elif [ -e "$HOME/.opencode/bin/opencode" ] || [ ! -e /usr/local/bin/opencode ]; then
@@ -52,12 +52,12 @@ log()  { printf '\033[38;5;214m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[0;31m!!! %s\033[0m\n' "$*" >&2; }
 ver_of() { "$1" --version 2>/dev/null | awk '{print $NF}' | sed 's/^v//'; }
 
-# PATH 上所有 opencode 的真实路径（按 realpath 去重；符号链接指向同一文件时只算一份）
+# Real paths of every opencode on PATH (deduplicated by realpath; symlinks to one file count once)
 oc_paths() {
     type -ap opencode 2>/dev/null | while IFS= read -r p; do readlink -f "$p"; done | awk '!seen[$0]++'
 }
 
-# 打印所有 opencode 安装及其版本
+# Print every opencode install with its version
 list_installs() {
     local p v
     while IFS= read -r p; do
@@ -76,39 +76,39 @@ TARGET="linux-$ARCH"
 
 ACTIVE="$(command -v opencode 2>/dev/null || echo "$BIN")"
 current="$(ver_of "$ACTIVE")"
-log "当前生效的 opencode: ${current:-unknown}  ($ACTIVE)"
+log "Active opencode: ${current:-unknown}  ($ACTIVE)"
 if [ "$(oc_paths | wc -l)" -gt 1 ]; then
-    warn "检测到多个 opencode 安装，PATH 首选的那个决定版本："
+    warn "Multiple opencode installs found; the first one on PATH decides the version:"
     list_installs
 fi
 
-log "查询最新版本…"
+log "Checking the latest version…"
 meta="$(curl -fsSL --retry 3 --connect-timeout 15 "$META_URL" 2>/dev/null || true)"
 latest="$(printf '%s' "$meta" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')"
 
 if [ -z "$latest" ]; then
-    warn "无法获取最新版本（网络问题），跳过本体更新"
+    warn "Cannot fetch the latest version (network issue); skipping the binary update"
 elif [ "$latest" = "$current" ]; then
-    log "本体已是最新（$current）"
+    log "Binary already up to date ($current)"
 elif [ -d "$NPM_GLOBAL_DIR" ] && command -v npm >/dev/null 2>&1; then
-    # 用非全局 --prefix 装进 /usr/local/lib：布局同全局安装，但 --omit=optional 才真正生效
-    # （npm 10 的 `npm i -g` 会无视它，把 4 个 linux-x64 变体全装上，~1.1G）。
-    # --no-save 保持 /usr/local/lib 只有 node_modules（与全局安装一致，不生成 package.json）。
-    log "npm 安装模式（--omit=optional，只装首选平台变体）-> @opencode/cli@$latest"
+    # Install into /usr/local/lib via a non-global --prefix: same layout as a global install, but
+    # npm 10's `npm i -g` ignores --omit=optional and pulls all 4 linux-x64 variants (~1.1G).
+    # --no-save keeps /usr/local/lib free of package.json, matching a global install.
+    log "npm install mode (--omit=optional, only the preferred platform variant) -> @opencode/cli@$latest"
     if [ -n "${SUDO_PASS:-}" ]; then
-        printf '%s\n' "$SUDO_PASS" | sudo -S -p '' npm i --omit=optional --no-save --prefix "$(dirname "$NPM_GLOBAL_DIR")" "@opencode/cli@$latest" || warn "npm 安装失败"
+        printf '%s\n' "$SUDO_PASS" | sudo -S -p '' npm i --omit=optional --no-save --prefix "$(dirname "$NPM_GLOBAL_DIR")" "@opencode/cli@$latest" || warn "npm install failed"
     else
-        sudo npm i --omit=optional --no-save --prefix "$(dirname "$NPM_GLOBAL_DIR")" "@opencode/cli@$latest" || warn "npm 安装失败"
+        sudo npm i --omit=optional --no-save --prefix "$(dirname "$NPM_GLOBAL_DIR")" "@opencode/cli@$latest" || warn "npm install failed"
     fi
     hash -r 2>/dev/null || true
-    log "本体 -> $(ver_of "$NPM_GLOBAL_DIR/bin/opencode.exe")  (需重启 opencode 才生效)"
+    log "Binary -> $(ver_of "$NPM_GLOBAL_DIR/bin/opencode.exe")  (restart opencode to apply)"
 else
-    log "最新版本: $latest   独立二进制模式（$TARGET）"
+    log "Latest: $latest   standalone binary mode ($TARGET)"
     if [ -L "$BIN" ]; then
-        warn "$BIN 是符号链接（指向 $(readlink -f "$BIN")），不覆盖它；本次仅更新插件"
+        warn "$BIN is a symlink (to $(readlink -f "$BIN")); not overwriting it, updating plugins only"
     else
-        # 缓存策略（2026-10-23 用户要求）：下载产物一律留在 $WORK/cache，
-        # 只有「安装完成且版本校验通过」后才删除 → 掉电/断网/中断后可续传或直接复用，不用重下 200MB。
+        # Cache policy (2026-10-23 user requirement): downloads stay in $WORK/cache and are removed
+        # only after "install complete and version verified" -> resume or reuse after power loss/network/interrupt instead of re-downloading 200MB.
         cache="$WORK/cache"
         mkdir -p "$cache"
         url="https://registry.npmjs.org/@opencode/cli-$TARGET/-/cli-$TARGET-$latest.tgz"
@@ -117,20 +117,20 @@ else
 
         have_tgz=0
         if [ -s "$tgz" ] && gzip -t "$tgz" 2>/dev/null; then
-            log "复用已下载的缓存: $tgz ($(du -h "$tgz" 2>/dev/null | cut -f1))——跳过下载"
+            log "Reusing cached download: $tgz ($(du -h "$tgz" 2>/dev/null | cut -f1))—skipping download"
             have_tgz=1
         elif [ -s "$tgz" ]; then
-            warn "缓存不完整（上次可能掉电），断点续传"
+            warn "Cache incomplete (possible power loss); resuming download"
         fi
 
-        log "下载 $url"
+        log "Downloading $url"
         if [ "$have_tgz" = 1 ] || curl -fL -C - --retry 5 --retry-all-errors --connect-timeout 20 --progress-bar -o "$tgz" "$url"; then
             rm -rf "$xd"
             mkdir -p "$xd"
             if tar -xzf "$tgz" -C "$xd"; then
                 new="$xd/package/bin/opencode"
                 if [ -f "$new" ]; then
-                    # 只保留一份备份（上一版本体）：先清掉更早的备份，避免每次升级堆 200M
+                    # Keep exactly one backup (previous binary): drop older backups so each upgrade does not pile up 200M
                     find "$WORK" -maxdepth 1 -type f -name 'opencode-backup-*' -delete 2>/dev/null || true
                     $SUDO cp -f "$BIN" "$WORK/opencode-backup-${current:-old}" 2>/dev/null || true
                     chmod 755 "$new"
@@ -142,45 +142,45 @@ else
                         mv -f "$BIN.new" "$BIN"
                     fi
                     installed="$(ver_of "$BIN")"
-                    log "本体已更新 -> ${installed:-unknown}  (需重启 opencode 才生效)"
-                    # 只有装完且校验通过才清缓存
+                    log "Binary updated -> ${installed:-unknown}  (restart opencode to apply)"
+                    # Clear the cache only after install and version verification
                     if [ "$installed" = "$latest" ]; then
                         rm -rf "$cache"
-                        log "安装校验通过（$latest），已清理下载缓存"
+                        log "Install verified ($latest); download cache cleared"
                     else
-                        warn "版本校验不符（期望 $latest，实测 ${installed:-unknown}），缓存保留在 $cache 备查"
+                        warn "Version mismatch (expected $latest, got ${installed:-unknown}); cache kept at $cache for inspection"
                     fi
                 else
-                    warn "归档中未找到 package/bin/opencode（缓存已保留: $tgz）"
+                    warn "package/bin/opencode not found in archive (cache kept: $tgz)"
                 fi
             else
-                warn "解压失败（缓存已保留: $tgz）"
+                warn "Extraction failed (cache kept: $tgz)"
             fi
         else
-            warn "下载失败（网络/代理超时），本体仍为 $current；已下载部分保留在 $tgz，下次自动续传"
+            warn "Download failed (network/proxy timeout); binary stays at $current; partial file kept at $tgz and resumed next run"
         fi
     fi
 fi
 
-# 升级后校验：命令实际解析到的版本是否已是最新
+# Post-upgrade check: does the command actually resolve to the latest version?
 hash -r 2>/dev/null || true
 after="$(ver_of "$(command -v opencode 2>/dev/null || echo "$BIN")")"
 if [ -n "$latest" ] && [ "$after" != "$latest" ]; then
-    warn "命令实际版本仍是 ${after:-unknown}（期望 $latest）——PATH 上有更新的副本被更旧的挡住了："
+    warn "Command still resolves to ${after:-unknown} (expected $latest) — an older copy shadows the newer one on PATH:"
     list_installs
-    warn "修复：把旧副本改名（如 mv <旧路径> <旧路径>.bak），或建符号链接指向新版"
+    warn "Fix: rename the old copy (e.g. mv <old-path> <old-path>.bak) or point a symlink at the new one"
 fi
 
-log "更新插件…"
-opencode plugin update || warn "opencode plugin update 失败"
+log "Updating plugins…"
+opencode plugin update || warn "opencode plugin update failed"
 
-# 插件更新会把 dist 里的 3s 硬超时还原，这里幂等重打（含 v2 那份 bundle）
+# Plugin updates restore the 3s hard timeout in dist; re-apply the patch idempotently (both v2 bundles)
 if [ -f "$HOME/.agent-oc/patch-supermemory-timeout.py" ]; then
-    log "重打 supermemory 超时补丁（3s -> 10s）…"
-    python3 "$HOME/.agent-oc/patch-supermemory-timeout.py" || warn "supermemory 超时补丁失败"
+    log "Re-applying the supermemory timeout patch (3s -> 10s)…"
+    python3 "$HOME/.agent-oc/patch-supermemory-timeout.py" || warn "supermemory timeout patch failed"
 fi
 
-log "检查插件状态…"
+log "Checking plugin status…"
 opencode plugin check || true
 
-log "完成。重启 opencode 后使用新版本。"
+log "Done. Restart opencode to use the new version."

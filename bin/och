@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""och — 实时查询 opencode 会话历史（不落快照，永远是最新库）。
+"""och — live queries over opencode session history (no snapshots; always the newest DB).
 
-用法：
-  och 关键词 [关键词2 ...]      模糊检索用户/助手正文，列出命中会话与片段
-  och -l [N]                    最近 N 个会话（默认 10）
-  och -s <session|id前缀>       打印某会话全文
+Usage:
+  och KEYWORD [KEYWORD2 ...]    Fuzzy search of user/assistant text; lists matching sessions and snippets
+  och -l [N]                    Most recent N sessions (default 10)
+  och -s <session|id-prefix>    Print one session in full
 
-直接读 ~/.local/share/opencode/opencode.db（只读模式，不阻塞 opencode 写入）。
+Reads ~/.local/share/opencode/opencode.db directly (read-only; never blocks opencode writes).
 """
 import os
 import sqlite3
@@ -79,17 +79,17 @@ def search(words):
         if all(w.lower() in low for w in words):
             hits.setdefault(sid, []).append((ts, role, text))
     if not hits:
-        print("（无命中）")
+        print("(no matches)")
         return
     rows = sorted(hits.items(), key=lambda kv: -kv[1][0][0])
-    print(f"{len(rows)} 个会话命中：\n")
+    print(f"{len(rows)} session(s) matched:\n")
     for sid, items in rows:
         title, d, ts = m.get(sid, ("", "", items[0][0]))
-        print(f"■ {dt.datetime.fromtimestamp(ts/1000):%Y-%m-%d}  {title or '(无标题)'}  [{d}]  {sid}")
+        print(f"■ {dt.datetime.fromtimestamp(ts/1000):%Y-%m-%d}  {title or '(untitled)'}  [{d}]  {sid}")
         for _, role, text in items[:2]:
             i = text.lower().find(words[0].lower())
             s = max(0, i - 60)
-            print(f"   {'你' if role=='user' else '助手'}: …{clean(text[s:i+180])}…")
+            print(f"   {'you' if role=='user' else 'assistant'}: …{clean(text[s:i+180])}…")
         print()
 
 
@@ -98,7 +98,7 @@ def recent(n):
     m = meta(c)
     rows = sorted(m.items(), key=lambda kv: -(kv[1][2] or 0))[:n]
     for sid, (title, d, ts) in rows:
-        print(f"{dt.datetime.fromtimestamp(ts/1000):%Y-%m-%d}  {title or '(无标题)'}  [{d}]  {sid}")
+        print(f"{dt.datetime.fromtimestamp(ts/1000):%Y-%m-%d}  {title or '(untitled)'}  [{d}]  {sid}")
 
 
 def show(prefix):
@@ -106,12 +106,12 @@ def show(prefix):
     m = meta(c)
     sid = next((k for k in m if k.startswith(prefix) or k[4:].startswith(prefix)), None)
     if not sid:
-        print("没找到该会话")
+        print("session not found")
         return
     title, d, ts = m[sid]
     print(f"# {title}\n{d}  {dt.datetime.fromtimestamp(ts/1000):%Y-%m-%d}  {sid}\n")
     for _, role, text, _ in sorted(texts(c, sid), key=lambda x: x[3]):
-        print(f"## {'用户' if role=='user' else '助手'}\n{text.strip()}\n")
+        print(f"## {'user' if role=='user' else 'assistant'}\n{text.strip()}\n")
 
 
 if __name__ == "__main__":

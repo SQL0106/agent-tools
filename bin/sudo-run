@@ -1,63 +1,63 @@
 #!/usr/bin/env bash
-# sudo-run — 需要特权的命令统一入口（2026-12-05 新增，2026-12-05 修订为纯 rc 判定）
+# sudo-run — single entry point for commands that need privileges (added 2026-12-05; rc-only check)
 #
-# 背景：opencode 已服务化（`opencode serve --service`，PPID 1），进程 env 里没有
-# SUDO_PASS；旧文档「SUDO_PASS 已在 shell 环境导出」对服务内工具链已失效。
+# Background: opencode now runs as a service (`opencode serve --service`, PPID 1) and its
+# process env has no SUDO_PASS, so "SUDO_PASS is exported in the shell" no longer holds for service tools.
 #
-# 设计约束（硬）：
-#   - 只用**退出码**判断成功/失败，不匹配任何提示语/错误文案；
-#   - 不按语言标签解析任何文档，口令来源只有两种结构化形式：
-#       1) 环境变量 SUDO_PASS（服务进程 env）
-#       2) 固定路径的受限文件：$HOME/.config/opencode/sudo.pass（不接受 env 改路径）
-#          0600/0400、单行纯值（原样读取；首行后只允许空白行）
-#   - 口令只经 stdin 传给 `sudo -S -p ''`，不进 argv（ps//proc 不可见）、
-#     不打印、不落日志、不写临时文件
-#   - 无来源时不猜、不交互提问：直接 `sudo -n`，由 rc 说话
+# Hard design constraints:
+#   - success/failure is decided by **exit code only**, never by matching prompt or error text;
+#   - no doc parsing by language tag; exactly two structured password sources:
+#       1) environment variable SUDO_PASS (service process env)
+#       2) restricted file at a fixed path: $HOME/.config/opencode/sudo.pass (path not overridable via env)
+#          0600/0400, one line holding only the value (read verbatim; only blank lines after it)
+#   - the password goes to `sudo -S -p ''` via stdin only, never argv (invisible to ps//proc),
+#     never printed, never logged, never written to a temp file
+#   - with no source, do not guess and do not prompt: run `sudo -n` and let the rc speak
 set -uo pipefail
 
 PROG=${0##*/}
-DEF_PASS_FILE=${HOME:?HOME 未设置}/.config/opencode/sudo.pass
+DEF_PASS_FILE=${HOME:?HOME is not set}/.config/opencode/sudo.pass
 
 usage() {
     cat >&2 <<EOF
-用法: $PROG [--check] <命令> [参数...]
+Usage: $PROG [--check] <command> [args...]
       $PROG --help
 
-把需要特权的命令交给 sudo 执行。口令来源（结构化，只有两种）：
-  1. 环境变量 SUDO_PASS
-  2. 文件 $HOME/.config/opencode/sudo.pass（固定，不可用 env 改）
-     要求：0600 或 0400、单行纯值（原样读取；首行后只允许空白行）
-都不存在时退回 sudo -n（仅免密白名单内命令可用）。
+Run a privileged command through sudo. Password sources (structured, exactly two):
+  1. environment variable SUDO_PASS
+  2. file $HOME/.config/opencode/sudo.pass (fixed; cannot be relocated via env)
+     requires: 0600 or 0400, one line holding only the value (read verbatim)
+If neither exists, fall back to sudo -n (only NOPASSWD allowlist entries work).
 
-口令只经 stdin 传给 sudo；成功/失败只看退出码。
-  --check   仅诊断（来源是否合规 + 一次提权测试），不执行你的命令
+The password reaches sudo via stdin; success/failure is judged by exit code alone.
+  --check   diagnostics only (source compliance + one privilege test); runs no command
 EOF
 }
 
-# 从一个“只含值”的受限文件读取首行；任何结构不合规都返回 1（不解析内容）。
+# Read the first line of a value-only restricted file; any structural violation returns 1 (content not parsed).
 read_pass_file() {
     local f=$1 mode line rest
-    [ -r "$f" ] || { printf '%s: 无来源: %s 不可读\n' "$PROG" "$f" >&2; return 1; }
+    [ -r "$f" ] || { printf '%s: no source: %s is not readable\n' "$PROG" "$f" >&2; return 1; }
     mode=$(stat -c '%a' "$f" 2>/dev/null || echo '')
     case $mode in
         600|400) ;;
-        *) printf '%s: 无来源: %s 权限为 %s，要求 600 或 400\n' "$PROG" "$f" "${mode:-未知}" >&2; return 1 ;;
+        *) printf '%s: no source: mode of %s is %s, expected 600 or 400\n' "$PROG" "$f" "${mode:-unknown}" >&2; return 1 ;;
     esac
     IFS= read -r line < "$f" || true
-    # 首行原样作为口令值（不裁剪、不解析、不解释），只做结构判定
-    [ -n "$line" ] || { printf '%s: 无来源: %s 首行为空\n' "$PROG" "$f" >&2; return 1; }
-    [ "${#line}" -le 512 ] || { printf '%s: 无来源: %s 首行超长\n' "$PROG" "$f" >&2; return 1; }
-    # 只允许一行：首行之后的任何一行只要含非空白字符即判不合规；
-    # 空行/纯空白行可容忍（结构判定，不解释内容）
+    # the first line is used verbatim as the password value (no trimming, parsing or interpretation)
+    [ -n "$line" ] || { printf '%s: no source: first line of %s is empty\n' "$PROG" "$f" >&2; return 1; }
+    [ "${#line}" -le 512 ] || { printf '%s: no source: first line of %s is too long\n' "$PROG" "$f" >&2; return 1; }
+    # single line only: any non-blank character after the first line is a violation;
+    # empty/whitespace-only lines are tolerated (structural check, content not interpreted)
     rest=$(sed -n '2,$p' "$f" 2>/dev/null)
     if [ -n "${rest//[[:space:]]/}" ]; then
-        printf '%s: 无来源: %s 含多行内容\n' "$PROG" "$f" >&2
+        printf '%s: no source: %s contains more than one line of content\n' "$PROG" "$f" >&2
         return 1
     fi
     printf '%s' "$line"
 }
 
-# 口令来源解析：成功则 stdout 输出值（唯一出口），失败 rc=1。
+# Password source resolution: on success the value goes to stdout (only exit), on failure rc=1.
 read_pass() {
     if [ -n "${SUDO_PASS:-}" ]; then
         printf '%s' "$SUDO_PASS"
@@ -66,7 +66,7 @@ read_pass() {
     read_pass_file "$DEF_PASS_FILE"
 }
 
-# 执行。优先级：askpass 助手（值不进上下文）> 结构化口令来源 > sudo -n。
+# Execute. Priority: askpass helper (value never enters the context) > structured source > sudo -n.
 run_cmd() {
     local pass rc
     if [ -n "${SUDO_ASKPASS:-}" ] && [ -x "${SUDO_ASKPASS}" ]; then
@@ -84,23 +84,23 @@ run_cmd() {
     return $?
 }
 
-# --check 用的结构化事实（全部来自 stat/rc，不读文案）
+# Structured facts for --check (all from stat/rc, never from message text)
 source_state() {
     if [ -n "${SUDO_PASS:-}" ]; then
-        printf 'SUDO_PASS            : 已设置（env）\n'
+        printf 'SUDO_PASS            : set (env)\n' 
     else
-        printf 'SUDO_PASS            : 未设置\n'
+        printf 'SUDO_PASS            : not set\n' 
     fi
     local f=$DEF_PASS_FILE
     if [ -r "$f" ]; then
-        printf '口令文件             : %s（存在，权限 %s）\n' "$f" "$(stat -c '%a' "$f" 2>/dev/null || echo '?')"
+        printf 'pass file            : %s (exists, mode %s)\n' "$f" "$(stat -c '%a' "$f" 2>/dev/null || echo '?')"
     else
-        printf '口令文件             : %s（不存在）\n' "$f"
+        printf 'pass file            : %s (missing)\n' "$f"
     fi
     if read_pass >/dev/null; then
-        printf '来源可用性           : 合规（值未读出到 stdout）\n'
+        printf 'pass source          : usable (value not printed to stdout)\n' 
     else
-        printf '来源可用性           : 不可用（原因见上方 stderr）\n'
+        printf 'pass source          : unavailable (reason on stderr above)\n' 
     fi
 }
 
@@ -118,9 +118,9 @@ done
 if [ "$check_mode" -eq 1 ]; then
     source_state
     if uid=$(run_cmd id -u 2>/dev/null); then
-        printf '提权测试             : 成功（uid=%s）\n' "$uid"
+        printf 'privilege test       : ok (uid=%s)\n' "$uid"
     else
-        printf '提权测试             : 失败（rc=%s；无可用来源或命令不在白名单）\n' "$?"
+        printf 'privilege test       : failed (rc=%s; no usable source or command not allowed)\n' "$?"
         exit 1
     fi
     exit 0

@@ -1,18 +1,18 @@
 ---
 name: Session Search
-description: 查本机 opencode 聊天记录（会话列表、关键词检索、按 seq 看消息/part、父子会话树）时使用。只读 CLI `session-search`，不手写 Python，不碰网络。
+description: Use when searching this machine's opencode chat history (session list, keyword search, messages/parts by seq, parent/child session tree). Read-only CLI `session-search`; never hand-write Python; never touch the network.
 ---
 
 # Session Search
 
-## 何时用
+## When to use
 
-- 用户问「之前那个会话」「上次聊到哪」「某句话在哪个聊天里」。
-- 需要翻旧决策/旧命令输出，但不想整段读历史。
-- 需要确认父子会话（子代理）关系与失败状态。
-- **不要**用 `och`（v1 schema，已坏）；不要每次临时写 Python + `sqlite3` 拼 SQL。
+- The user asks about "that session earlier", "where did we leave off", or "which chat contains this line".
+- You need an old decision or old command output without reading the whole history.
+- You need to confirm parent/child (subagent) relationships and failure states.
+- Do **not** use `och` (v1 schema, broken); do not write one-off Python + `sqlite3` SQL every time.
 
-## 命令
+## Commands
 
 ```sh
 session-search list [--limit N] [--dir PATH]
@@ -21,14 +21,14 @@ session-search show <session-id> [--seq-from A] [--seq-to B] [--types text,tool,
 session-search tree <session-id>
 ```
 
-全局 `--json` 可加在任意位置，输出机器可读 JSON。默认输出单行/截断，适合管道与低上下文占用。
+The global `--json` flag may be placed anywhere and emits machine-readable JSON. Default output is single-line/truncated, which suits pipes and keeps context usage low.
 
-- `list`：按 `time_updated` 倒序，输出 `更新时间 会话ID agent 状态 标题 目录`。`--dir` 匹配该目录或其子目录。
-- `search`：标题 + 消息正文 + part（工具输出/reasoning）全文匹配，返回会话行和首个命中片段。ASCII 短词（`NPU`/`ASR`/`npu` 等 ≤3 字符或全大写）按词边界匹配，避免 `input` 误命中 `npu`；中文按子串。
-- `show`：按 `seq` 输出消息与 part；`--types` 过滤 part 类型（`text`/`tool`/`reasoning`，用户/系统消息归入 `text`）；默认每条截断 300 字符，`--max-chars` 调整，`--full` 不截断。支持唯一 session-id 前缀。
-- `tree`：从顶层祖先展开整棵父子树，子会话按创建时间排序，并打印目标路径。
+- `list`: newest `time_updated` first, printing `updated session-id agent state title directory`. `--dir` matches that directory or any of its subdirectories.
+- `search`: full-text match over title + message body + parts (tool output/reasoning), returning the session line plus the first hit snippet. Short ASCII terms (`NPU`/`ASR`/`npu`, i.e. <=3 chars or all uppercase) match on word boundaries so `input` does not hit `npu`; CJK terms match as substrings.
+- `show`: prints messages and parts ordered by `seq`; `--types` filters part types (`text`/`tool`/`reasoning`; user/system messages count as `text`); each entry is truncated to 300 chars by default, `--max-chars` adjusts that, `--full` disables truncation. A unique session-id prefix is accepted.
+- `tree`: expands the whole parent/child tree from the top-level ancestor, child sessions sorted by creation time, and prints the path to the target session.
 
-## 真实输出
+## Real output
 
 ```text
 $ session-search list --limit 3
@@ -60,22 +60,22 @@ ses_dbb9ffe9effe945PUkPXpfK12b  interrupted  手机NPU转写方案  2026-12-05 1
   - ses_dba6ceb7cffe14ZCuo3QhArM04  failed  拆 APK 查转写能力  2026-12-05 17:39
 ```
 
-## 比手写 Python 好在哪
+## Why it beats hand-written Python
 
-1. **固定口径**：状态判定（archived/suspended/failed/interrupted/busy/idle）、时间格式、截断长度、片段居中都已统一，不会每次换一种输出。
-2. **少犯错**：自动处理 `session_message.data`、`session_part.data` 的 JSON 结构与工具 `state.error/content/output` 多种形态；手写查询常漏 part 或把 JSON 原样吐出来。
-3. **省上下文**：默认截断 + 命中片段，不把整段历史灌进上下文；`--json` 需要结构化时再取。
-4. **少敲命令**：一条命令完成「找会话 → 看片段 → 展开消息 → 看子代理树」，无需记 schema。
-5. **安全**：以 `mode=ro` 只读打开 DB；不写文件、不发网络请求；不读取/打印任何环境变量或凭据。
+1. **Fixed conventions**: state classification (archived/suspended/failed/interrupted/busy/idle), time format, truncation length and snippet centering are unified, so the output does not change shape from one query to the next.
+2. **Fewer mistakes**: handles the JSON shapes of `session_message.data` and `session_part.data` plus the many forms of tool `state.error/content/output`; hand-written queries routinely miss parts or dump raw JSON.
+3. **Saves context**: truncation + hit snippets by default, so the whole history never floods context; use `--json` only when you need structure.
+4. **Fewer commands**: one command covers "find the session -> read the snippet -> expand messages -> view the subagent tree", with no schema to memorize.
+5. **Safe**: opens the DB read-only with `mode=ro`; writes no files, makes no network requests, reads/prints no environment variables or credentials.
 
-## 只读承诺
+## Read-only guarantee
 
-- 连接串固定 `file:~/.local/share/opencode/opencode.db?mode=ro`，代码中没有 INSERT/UPDATE/DELETE/DDL。
-- 不改任何 session、不删除、不压缩、不触碰 `-wal`/`-shm` 内容。
-- 实测每次命令前后 DB md5 一致；DB 本身会被运行中的 opencode 持续写入，因此不同时刻 hash 会变，判断标准是「同一对 before/after 相同」。
+- The connection string is fixed to `file:~/.local/share/opencode/opencode.db?mode=ro`, and the code contains no INSERT/UPDATE/DELETE/DDL.
+- Does not modify, delete or compact any session, and does not touch `-wal`/`-shm` content.
+- Measured: the DB md5 is identical before and after each command; the DB itself is continuously written by a running opencode, so hashes differ across moments — the criterion is that a matching before/after pair is identical.
 
-## 注意
+## Notes
 
-- `seq` 会因 compaction 出现空洞；`show --seq-from/--seq-to` 只返回实际存在的消息，末尾 `(N message(s))` 是真实条数。
-- `search` 的 `--limit` 是命中会话数，不是扫描行数；内部会多取候选再按词边界复核。
-- 需要完整工具输出时用 `show --full`；极长输出仍可能被 opencode 自身落盘，DB 里只存摘要/指针。
+- `seq` has gaps after compaction; `show --seq-from/--seq-to` returns only messages that actually exist, and the trailing `(N message(s))` is the true count.
+- `search --limit` counts matching sessions, not scanned rows; internally it over-fetches candidates and then re-checks word boundaries.
+- Use `show --full` when you need complete tool output; extremely long output may still be spilled to disk by opencode itself, leaving only a summary/pointer in the DB.

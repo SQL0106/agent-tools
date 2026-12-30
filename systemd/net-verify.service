@@ -1,5 +1,5 @@
 [Unit]
-Description=net-verify: 网络配置自检（TUN/mihomo/DNS/镜像）
+Description=net-verify: network configuration self-check (TUN/mihomo/DNS/mirror)
 Documentation=file:%h/agent-tools/docs/net-verify.md
 After=network-online.target
 Wants=network-online.target

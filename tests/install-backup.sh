@@ -1,9 +1,9 @@
 #!/bin/sh
-# install.sh 备份冲突回归：全部在假 HOME（临时目录）里跑，绝不碰真实
-# ~/.local/bin 或 ~/.config/opencode/skills。
-# 覆盖：首次安装 / 同日第二次（已一致，无动作）/ 备份目录里已有同名目录 +
-# 目标为断链 symlink / 普通文件 / 目标本身是目录 / --dry-run 显示最终目录 /
-# --check rc=0。
+# install.sh backup-conflict regression: all tests run in a fake HOME (temp dir), never touching real
+# ~/.local/bin or ~/.config/opencode/skills.
+# Covers: first install / second install same day (already consistent, no-op) / existing same-named dir in backup dir +
+# broken symlink target / regular file target / target is itself a directory / --dry-run shows final directory /
+# --check rc=0.
 set -u
 
 SRC=$(cd "$(dirname "$0")/.." && pwd)
@@ -11,7 +11,7 @@ TMP=$(mktemp -d "${TMPDIR:-/tmp}/agent-tools-install-test.XXXXXX") || exit 1
 cleanup() { [ -n "${TMP:-}" ] && [ -d "$TMP" ] && rm -rf "$TMP"; }
 trap cleanup EXIT HUP INT TERM
 
-# 假 HOME，且清掉可能污染安装目标的继承变量
+# Fake HOME, and clear inherited variables that could pollute install targets
 unset AGENT_TOOLS_BIN AGENT_TOOLS_SKILL SSHKIT_BIN
 HOME=$TMP/home
 export HOME
@@ -27,13 +27,13 @@ bad() { n=$((n + 1)); fail=1; printf 'FAIL %s\n' "$*"; }
 
 run() { sh "$SRC/install.sh" "$@" >"$TMP/out" 2>&1; echo $?; }
 
-# ---- 0) 空 HOME：--check 应报不一致 ----
+# ---- 0) Empty HOME: --check must report inconsistency ----
 rc=$(run --check)
-[ "$rc" -eq 1 ] && ok "空 HOME --check rc=1" || bad "空 HOME --check 期望 rc=1，实得 $rc"
+[ "$rc" -eq 1 ] && ok "empty HOME --check rc=1" || bad "empty HOME --check expected rc=1, got $rc"
 
-# ---- 1) 首次安装：全部 symlink 指向仓库 ----
+# ---- 1) First install: all symlinks point to the repo ----
 rc=$(run)
-[ "$rc" -eq 0 ] && ok "首次安装 rc=0" || bad "首次安装 rc=$rc: $(cat "$TMP/out")"
+[ "$rc" -eq 0 ] && ok "first install rc=0" || bad "first install rc=$rc: $(cat "$TMP/out")"
 ntool=0
 for f in "$SRC"/bin/*; do
     [ -f "$f" ] || continue
@@ -41,73 +41,73 @@ for f in "$SRC"/bin/*; do
     case $t in *.bak|*.bak-*|*~|__pycache__) continue ;; esac
     ntool=$((ntool + 1))
     got=$(readlink "$BIN/$t" 2>/dev/null || true)
-    [ "$got" = "$f" ] && ok "首次安装 $t -> bin/$t" || bad "首次安装 $t 指向 $got"
+    [ "$got" = "$f" ] && ok "first install $t -> bin/$t" || bad "first install $t points to $got"
 done
 got=$(readlink "$SKILLS/session-search" 2>/dev/null || true)
-[ "$got" = "$SRC/skills/session-search" ] && ok "首次安装 skill symlink" || bad "首次安装 skill 指向 $got"
+[ "$got" = "$SRC/skills/session-search" ] && ok "first install skill symlink" || bad "first install skill points to $got"
 
-# ---- 2) 同日第二次：已一致，必须无动作、无备份 ----
+# ---- 2) Second install same day: already consistent, must be a no-op with no backup ----
 rc=$(run)
-[ "$rc" -eq 0 ] && ok "第二次安装 rc=0" || bad "第二次安装 rc=$rc"
-if grep -q '备份:' "$TMP/out"; then
-    bad "第二次安装产生了备份: $(grep '备份:' "$TMP/out")"
+[ "$rc" -eq 0 ] && ok "second install rc=0" || bad "second install rc=$rc"
+if grep -q 'backup:' "$TMP/out"; then
+    bad "second install created a backup: $(grep 'backup:' "$TMP/out")"
 else
-    ok "第二次安装无备份动作"
+    ok "second install performed no backup"
 fi
 [ "$(find "$BIN" "$SKILLS" -maxdepth 1 -name '.bak-agent-tools-*' | wc -l)" -eq 0 ] \
-    && ok "第二次安装未产生备份目录" || bad "第二次安装产生了备份目录"
+    && ok "second install created no backup directory" || bad "second install created a backup directory"
 
-# ---- 3) 备份目录里已有同名目录 + 目标为断链：必须 rc=0 且不覆盖 ----
+# ---- 3) Same-named dir already in backup dir + broken symlink target: must rc=0 without overwriting ----
 base=$SKILLS/.bak-agent-tools-$STAMP
 mkdir -p "$base/session-search"
 echo KEEP-DIR > "$base/session-search/KEEP"
 rm -f "$SKILLS/session-search"
-ln -s "$TMP/does-not-exist" "$SKILLS/session-search"   # 断链
+ln -s "$TMP/does-not-exist" "$SKILLS/session-search"   # broken symlink
 
 rc=$(run --dry-run)
 [ "$rc" -eq 0 ] && ok "dry-run rc=0" || bad "dry-run rc=$rc"
 if grep -qF -- "-> $base-2/" "$TMP/out"; then
-    ok "dry-run 显示唯一备份目录 $base-2"
+    ok "dry-run shows unique backup directory $base-2"
 else
-    bad "dry-run 未显示唯一备份目录: $(cat "$TMP/out")"
+    bad "dry-run did not show unique backup directory: $(cat "$TMP/out")"
 fi
 [ -L "$SKILLS/session-search" ] && [ ! -e "$SKILLS/session-search" ] \
-    && ok "dry-run 未改动目标" || bad "dry-run 改动了目标"
+    && ok "dry-run did not modify target" || bad "dry-run modified target"
 
 rc=$(run)
-[ "$rc" -eq 0 ] && ok "同名目录冲突 + 断链：rc=0" || bad "同名目录冲突 rc=$rc: $(cat "$TMP/out")"
+[ "$rc" -eq 0 ] && ok "same-named dir conflict + broken symlink: rc=0" || bad "same-named dir conflict rc=$rc: $(cat "$TMP/out")"
 got=$(readlink "$SKILLS/session-search" 2>/dev/null || true)
-[ "$got" = "$SRC/skills/session-search" ] && ok "冲突后新 symlink 正确" || bad "冲突后 symlink 指向 $got"
-[ -f "$base/session-search/KEEP" ] && ok "旧备份目录里的内容仍在" || bad "旧备份目录被破坏"
+[ "$got" = "$SRC/skills/session-search" ] && ok "new symlink correct after conflict" || bad "symlink after conflict points to $got"
+[ -f "$base/session-search/KEEP" ] && ok "old backup directory content still present" || bad "old backup directory was corrupted"
 bak=$(ls -d "$base"-* 2>/dev/null | head -1)
 [ -n "$bak" ] && [ -L "$bak/session-search" ] \
-    && ok "断链被备份到唯一目录 $(basename "$bak")" || bad "未在唯一目录找到断链备份"
+    && ok "broken symlink backed up to unique directory $(basename "$bak")" || bad "broken symlink backup not found in unique directory"
 
-# ---- 4) 目标为普通文件：备份到当天目录 ----
+# ---- 4) Target is a regular file: backed up into today's directory ----
 rm -f "$BIN/session-search"
 echo OLD-FILE > "$BIN/session-search"
 rc=$(run)
-[ "$rc" -eq 0 ] && ok "普通文件替换 rc=0" || bad "普通文件替换 rc=$rc: $(cat "$TMP/out")"
+[ "$rc" -eq 0 ] && ok "regular file replacement rc=0" || bad "regular file replacement rc=$rc: $(cat "$TMP/out")"
 got=$(readlink "$BIN/session-search" 2>/dev/null || true)
-[ "$got" = "$SRC/bin/session-search" ] && ok "普通文件替换后 symlink 正确" || bad "普通文件替换后指向 $got"
+[ "$got" = "$SRC/bin/session-search" ] && ok "symlink correct after regular file replacement" || bad "after regular file replacement points to $got"
 [ -f "$BIN/.bak-agent-tools-$STAMP/session-search" ] \
     && [ "$(cat "$BIN/.bak-agent-tools-$STAMP/session-search")" = OLD-FILE ] \
-    && ok "旧普通文件已备份且内容完整" || bad "旧普通文件未按预期备份"
+    && ok "old regular file backed up with content intact" || bad "old regular file not backed up as expected"
 
-# ---- 5) 目标本身是目录：移入备份目录，不得删除 ----
+# ---- 5) Target is itself a directory: move into backup dir, never delete ----
 rm -f "$BIN/rshc"
 mkdir -p "$BIN/rshc"
 echo KEEP-DST > "$BIN/rshc/KEEP"
 rc=$(run)
-[ "$rc" -eq 0 ] && ok "目标为目录 rc=0" || bad "目标为目录 rc=$rc: $(cat "$TMP/out")"
+[ "$rc" -eq 0 ] && ok "directory target rc=0" || bad "directory target rc=$rc: $(cat "$TMP/out")"
 got=$(readlink "$BIN/rshc" 2>/dev/null || true)
-[ "$got" = "$SRC/bin/rshc" ] && ok "目标为目录时 symlink 正确" || bad "目标为目录时指向 $got"
+[ "$got" = "$SRC/bin/rshc" ] && ok "symlink correct when target is a directory" || bad "when target is a directory points to $got"
 [ -f "$BIN/.bak-agent-tools-$STAMP/rshc/KEEP" ] \
-    && ok "旧目录被完整移入备份，未删除" || bad "旧目录内容丢失"
+    && ok "old directory fully moved into backup, not deleted" || bad "old directory content lost"
 
-# ---- 6) 最终 --check 一致 ----
+# ---- 6) Final --check consistent ----
 rc=$(run --check)
-[ "$rc" -eq 0 ] && ok "最终 --check rc=0" || bad "最终 --check rc=$rc: $(cat "$TMP/out")"
+[ "$rc" -eq 0 ] && ok "final --check rc=0" || bad "final --check rc=$rc: $(cat "$TMP/out")"
 
-printf '\n%s 项，fail=%s\n' "$n" "$fail"
+printf '\n%s items, fail=%s\n' "$n" "$fail"
 exit "$fail"

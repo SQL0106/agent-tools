@@ -1,11 +1,11 @@
 __pycache__/
 *.pyc
-# 备份文件（*.bak-<日期>-<原因>）不进仓库
+# Backup files (*.bak-<date>-<reason>) do not enter the repo
 *.bak
 *.bak-*
 
-# 会话/调试草稿（含本机痕迹，不入库）
+# Session/debug drafts (contain local traces, not committed)
 .agent/
 .tmp/
-# install.sh 备份目录
+# install.sh backup directory
 .bak-agent-tools-*/

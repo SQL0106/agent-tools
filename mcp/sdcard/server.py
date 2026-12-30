@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""sdcard MCP server — 经宿主 Android 的 rsh 侧 sdcard CLI 操作 /sdcard。
+"""sdcard MCP server — operate on /sdcard through the sdcard CLIs on the host, via rsh.
 
-纯 Python 标准库，无第三方依赖；MCP over stdio（每行一个 JSON-RPC 2.0
-报文，无内嵌换行）。stdout 只输出协议报文，诊断信息一律走 stderr。
+Pure Python standard library, no third-party dependencies; MCP over stdio (one JSON-RPC 2.0
+message per line, no embedded newlines). stdout carries protocol messages only; all
+diagnostics go to stderr.
 
-实现不重复任何 rsh / content call 逻辑，全部落到 ~/.local/bin 的三个 CLI：
-  sdcard-scan   触发 MediaProvider 扫描（连调两次 scan_file）
-  sdcard-put    写文件后自动扫描
-  sdcard-rm     删除 /sdcard 下文件/目录（越界路径拒绝）
+No rsh / content call logic is duplicated here; everything delegates to the three CLIs in
+~/.local/bin:
+  sdcard-scan   trigger a MediaProvider scan (calls scan_file twice)
+  sdcard-put    write a file and scan it
+  sdcard-rm     delete files/directories under /sdcard (rejects out-of-scope paths)
 
 Tools:
-  sdcard_info   挂载/容量/是否带 gid 1023 概览
-  sdcard_scan   扫指定路径，或扫最近 N 分钟改动的文件
-  sdcard_put    本地文件或 stdin 内容写入 /sdcard 并扫描
-  sdcard_rm     删除 /sdcard 下文件（可选递归）
+  sdcard_info   mount/capacity overview and whether gid 1023 is present
+  sdcard_scan   scan given paths, or files modified in the last N minutes
+  sdcard_put    write a local file or stdin content into /sdcard and scan it
+  sdcard_rm     delete files under /sdcard (optionally recursive)
 """
 
 import json
@@ -24,7 +26,8 @@ import sys
 
 PROTOCOL_DEFAULT = "2024-11-05"
 LOCAL_BIN = os.path.expanduser("~/.local/bin")
-# CLI 都不在时给足时间：scan 单文件两次 content call + 1s 间隔可能 10s+
+# Timeouts are generous when no CLI is present: scanning one file makes two content calls
+# plus a 1s gap, which can exceed 10s.
 TIMEOUT_INFO = 30
 TIMEOUT_SCAN = 120
 TIMEOUT_PUT = 600
@@ -49,10 +52,10 @@ def find_cli(name):
 
 
 def run_cli(name, args, stdin=None, timeout=60):
-    """跑一个 sdcard CLI，返回 (ok, 输出摘要)。输出同时写 stderr 便于排障。"""
+    """Run one sdcard CLI, return (ok, output summary). Output also goes to stderr for debugging."""
     path = find_cli(name)
     if not path:
-        return False, "找不到命令 %s（检查 ~/.local/bin 是否已安装）" % name
+        return False, "command %s not found (is ~/.local/bin installed?)" % name
     env = dict(os.environ)
     env["PATH"] = LOCAL_BIN + os.pathsep + env.get("PATH", "/usr/bin:/bin")
     cmd = [path] + args
@@ -61,14 +64,14 @@ def run_cli(name, args, stdin=None, timeout=60):
         r = subprocess.run(cmd, input=stdin, capture_output=True,
                            timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
-        return False, "%s 超时（>%ss）: %s" % (name, timeout, " ".join(args))
+        return False, "%s timed out (>%ss): %s" % (name, timeout, " ".join(args))
     except OSError as e:
-        return False, "%s 启动失败: %r" % (name, e)
+        return False, "%s failed to start: %r" % (name, e)
     out = r.stdout.decode("utf-8", "replace").strip()
     err = r.stderr.decode("utf-8", "replace").strip()
     if r.returncode != 0:
-        return False, "%s 退出码 %d%s" % (
-            name, r.returncode, ("；stderr: " + err[:600]) if err else "")
+        return False, "%s exited %d%s" % (
+            name, r.returncode, ("; stderr: " + err[:600]) if err else "")
     return True, out or "(no output)"
 
 
@@ -104,8 +107,8 @@ def tool_info(a):
         except Exception as e:
             lines.append("## %s\nerror %r" % (title, e))
     lines.append("## gid 1023 (media_rw)\n%s" % (
-        "yes — 当前进程可直接写 /sdcard" if has_media_rw()
-        else "NO — CLI 会用 sg media_rw 自愈重入（sdcard-put/-rm 需要）"))
+        "yes — this process can write /sdcard directly" if has_media_rw()
+        else "NO — the CLI re-executes itself via sg media_rw (needed by sdcard-put/-rm)"))
     clis = {n: find_cli(n) for n in ("sdcard-scan", "sdcard-put", "sdcard-rm")}
     lines.append("## CLI\n" + "\n".join(
         "%-12s %s" % (k, v or "MISSING") for k, v in clis.items()))
@@ -121,7 +124,7 @@ def tool_scan(a):
             ok, msg = run_cli("sdcard-scan", [p], timeout=TIMEOUT_SCAN)
             ok_all = ok_all and ok
             rows.append("%s  %s  %s" % ("OK  " if ok else "FAIL", p, msg))
-        return ok_all, "扫描 %d 项:\n%s" % (len(paths), "\n".join(rows))
+        return ok_all, "scanned %d path(s):\n%s" % (len(paths), "\n".join(rows))
     if recent is None:
         recent = 15
     try:
@@ -129,30 +132,30 @@ def tool_scan(a):
         if recent < 1 or recent > 100000:
             raise ValueError
     except (TypeError, ValueError):
-        return False, "recent_minutes 必须是正整数，收到 %r" % (a.get("recent_minutes"),)
+        return False, "recent_minutes must be a positive integer, got %r" % (a.get("recent_minutes"),)
     ok, msg = run_cli("sdcard-scan", ["-r", str(recent)], timeout=TIMEOUT_SCAN)
-    return ok, "扫描最近 %d 分钟改动的文件:\n%s" % (recent, msg)
+    return ok, "scanned files modified in the last %d minutes:\n%s" % (recent, msg)
 
 
 def tool_put(a):
     src, dst = a.get("src"), a.get("dst")
     content = a.get("content")
     if not src or not dst:
-        return False, "需要 src 与 dst 参数"
+        return False, "src and dst are required"
     if not in_sdcard(dst):
-        return False, "目标必须在 /sdcard 或 /storage/emulated/0 下: %s" % dst
+        return False, "destination must be under /sdcard or /storage/emulated/0: %s" % dst
     if src == "-":
         if content is None:
-            return False, "src='-' 时必须给 content（作为 stdin 内容）"
+            return False, "src='-' requires content (used as stdin)"
         data = content.encode("utf-8")
     else:
         if not os.path.exists(src):
-            return False, "源不存在: %s" % src
+            return False, "source not found: %s" % src
         data = None
     ok, msg = run_cli("sdcard-put", [src, dst], stdin=data, timeout=TIMEOUT_PUT)
     if not ok:
-        return False, "sdcard-put 失败: %s" % msg
-    # 落地路径（src 为文件且 dst 以 / 结尾时实际文件名会变）
+        return False, "sdcard-put failed: %s" % msg
+    # Landed path (the actual file name changes when src is a file and dst ends with /)
     landed = dst
     try:
         if src != "-" and (os.path.isdir(dst) or dst.endswith("/")):
@@ -165,49 +168,47 @@ def tool_put(a):
             size = str(os.path.getsize(landed))
         except OSError:
             pass
-    return True, "已写入 %s（%s 字节，媒体库已扫描）\n%s" % (landed, size, msg)
+    return True, "wrote %s (%s bytes, media scan done)\n%s" % (landed, size, msg)
 
 
 def tool_rm(a):
     paths = a.get("paths") or []
     if not paths:
-        return False, "需要 paths（字符串数组）"
+        return False, "paths is required (array of strings)"
     bad = [p for p in paths if not in_sdcard(p)]
     if bad:
-        return False, "拒绝删除 /sdcard 之外的路径: %s" % ", ".join(bad)
+        return False, "refusing to delete paths outside /sdcard: %s" % ", ".join(bad)
     args = (["-r"] if a.get("recursive") else []) + list(paths)
     ok, msg = run_cli("sdcard-rm", args, timeout=TIMEOUT_RM)
     if not ok:
-        return False, "sdcard-rm 失败: %s" % msg
-    return True, "删除结果:\n%s\n注意: 媒体库记录不会自动移除，可能残留指向空文件的幽灵条目。" % msg
+        return False, "sdcard-rm failed: %s" % msg
+    return True, "delete result:\n%s\nnote: media store records are not removed, ghost entries pointing at missing files may remain." % msg
 
 
 TOOLS = [
     {"name": "sdcard_info",
-     "description": "查看 /sdcard（宿主 /data/media/0）的挂载类型、剩余空间，以及当前进程是否带 gid 1023(media_rw)，"
-                    "用来判断容器内能否直接读写 sdcard、为什么写入后媒体库看不到",
+     "description": "Show /sdcard (host /data/media/0) mount type and free space, and whether this process has gid 1023 (media_rw).",
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "sdcard_scan",
-     "description": "触发宿主 MediaProvider 扫描，让媒体库感知容器内写入 /sdcard 的文件（相册/音乐 App 看不到时用）。"
-                    "有 paths 就逐个扫；否则扫最近 recent_minutes 分钟内改动的文件",
+     "description": "Trigger a host MediaProvider scan so the media store sees files written into /sdcard inside the container; scans each given path, or files modified in the last recent_minutes minutes.",
      "inputSchema": {"type": "object", "properties": {
          "paths": {"type": "array", "items": {"type": "string"},
-                   "description": "要扫描的绝对路径，如 /sdcard/Download/a.txt"},
+                   "description": "absolute path to scan, e.g. /sdcard/Download/a.txt"},
          "recent_minutes": {"type": "integer",
-                            "description": "无 paths 时扫最近 N 分钟，默认 15"}}}},
+                            "description": "scan files modified in the last N minutes when paths is absent, default 15"}}}},
     {"name": "sdcard_put",
-     "description": "把容器内文件或直接给的文本内容写入 /sdcard 并自动触发媒体库扫描（写入类操作走这个，不要用 shell 直接 cp）",
+     "description": "Write a local file or inline text into /sdcard and scan it into the media store (use this for writes instead of a plain shell cp).",
      "inputSchema": {"type": "object", "properties": {
-         "src": {"type": "string", "description": "本地文件路径；'-' 表示用 content 作为 stdin 内容"},
-         "dst": {"type": "string", "description": "目标，必须在 /sdcard 或 /storage/emulated/0 下"},
-         "content": {"type": "string", "description": "src='-' 时的文本内容"}},
+         "src": {"type": "string", "description": "local file path; '-' means use content as stdin"},
+         "dst": {"type": "string", "description": "destination, must be under /sdcard or /storage/emulated/0"},
+         "content": {"type": "string", "description": "text content when src='-'"}},
          "required": ["src", "dst"]}},
     {"name": "sdcard_rm",
-     "description": "删除 /sdcard 下的文件或目录（recursive=true 时用 rm -r）。注意媒体库记录不会随之移除",
+     "description": "Delete files or directories under /sdcard (recursive=true uses rm -r); media store records are not removed.",
      "inputSchema": {"type": "object", "properties": {
          "paths": {"type": "array", "items": {"type": "string"},
-                   "description": "要删除的绝对路径"},
-         "recursive": {"type": "boolean", "description": "递归删除目录，默认 false"}},
+                   "description": "absolute path to delete"},
+         "recursive": {"type": "boolean", "description": "delete directories recursively, default false"}},
          "required": ["paths"]}},
 ]
 

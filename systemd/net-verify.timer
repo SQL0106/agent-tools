@@ -1,5 +1,5 @@
 [Unit]
-Description=net-verify 定时自检（开机后 2 分钟 + 每天一次）
+Description=net-verify scheduled self-check (2 min after boot + daily)
 
 [Timer]
 OnBootSec=2min

@@ -1,20 +1,20 @@
 # session-search
 
-只读检索本机 opencode 会话的 CLI。技能说明的源文件在
-[`../skills/session-search/SKILL.md`](../skills/session-search/SKILL.md)，`install.sh`
-会把它 symlink 到 opencode 的技能目录。
+Read-only CLI for searching local opencode sessions. The skill description's source file is
+[`../skills/session-search/SKILL.md`](../skills/session-search/SKILL.md); `install.sh`
+symlinks it into the opencode skills directory.
 
-**源码**：`bin/session-search`（Python 3 标准库，无第三方依赖）。
+**Source**: `bin/session-search` (Python 3 stdlib, no third-party dependencies).
 
-## 何时用
+## When to use
 
-- 用户问「之前那个会话」「上次聊到哪」「某句话在哪个聊天里」。
-- 需要翻旧决策/旧命令输出，但不想整段读历史。
-- 需要确认父子会话（子代理）关系与失败状态。
+- The user asks "that earlier session", "where did we leave off", "which chat was that line in".
+- You need old decisions or command output without reading whole stretches of history.
+- You need to confirm parent/child (subagent) relationships and failure states.
 
-不要用 `och`（v1 schema，新库请用本工具），也不要每次临时写 Python + `sqlite3` 拼 SQL。
+Do not use `och` (v1 schema; use this tool for current DBs), and do not hand-roll Python + `sqlite3` SQL each time.
 
-## 命令
+## Commands
 
 ```sh
 session-search list [--limit N] [--dir PATH]
@@ -23,16 +23,16 @@ session-search show <session-id> [--seq-from A] [--seq-to B] [--types text,tool,
 session-search tree <session-id>
 ```
 
-全局 `--json` 可加在任意位置，输出机器可读 JSON。默认输出单行/截断，适合管道与低上下文占用。
+Global `--json` can be added anywhere and emits machine-readable JSON. Default output is one line per item and truncated, suited to pipes and low context usage.
 
-- `list`：按 `time_updated` 倒序，输出 `更新时间 会话ID agent 状态 标题 目录`。`--dir` 匹配该目录或其子目录。
-- `search`：标题 + 消息正文 + part（工具输出/reasoning）全文匹配，返回会话行和首个命中片段。
-  ASCII 短词（≤3 字符或全大写）按词边界匹配，避免 `input` 误命中 `npu`；中文按子串。
-- `show`：按 `seq` 输出消息与 part；`--types` 过滤 part 类型（用户/系统消息归入 `text`）；
-  默认每条截断 300 字符（`--max-chars` 调整，`--full` 不截断）；支持唯一 session-id 前缀。
-- `tree`：从顶层祖先展开整棵父子树，子会话按创建时间排序，并打印目标路径。
+- `list`: sorted by `time_updated` descending, printing `updated-at session-id agent status title directory`. `--dir` matches that directory or its subdirectories.
+- `search`: full-text match over title + message bodies + parts (tool output/reasoning), returning the session line and the first hit snippet.
+  ASCII short words (≤3 chars or all caps) match on word boundaries so `input` does not hit `npu`; Chinese matches as a substring.
+- `show`: prints messages and parts by `seq`; `--types` filters part types (user/system messages count as `text`);
+  each item is truncated to 300 chars by default (`--max-chars` to adjust, `--full` for no truncation); unique session-id prefixes are accepted.
+- `tree`: expands the whole parent/child tree from the top ancestor, sorts children by creation time, and prints the target path.
 
-示例：
+Example:
 
 ```text
 $ session-search list --limit 3
@@ -43,23 +43,23 @@ $ session-search search NPU --limit 5
     [title] 手机NPU转写方案
 ```
 
-## 数据源与优先级
+## Data source and precedence
 
-- 固定读 `~/.local/share/opencode/opencode.db`（可用 `--db` 覆盖，见 `--help`）。
-- 连接串 `file:<db>?mode=ro`，只读打开；不改 session、不删除、不压缩、
-  不触碰 `-wal`/`-shm` 内容。
-- 没有别的数据源，也不联网；不读取/打印任何环境变量或凭据。
-- 旧版本（v1 schema）的库用 `och`；本工具面向当前 schema。
+- Always reads `~/.local/share/opencode/opencode.db` (override with `--db`, see `--help`).
+- Connect string `file:<db>?mode=ro`, opened read-only; no session changes, no deletes, no compaction,
+  no touching `-wal`/`-shm` contents.
+- No other data source and no network access; does not read or print any environment variable or credential.
+- For old v1-schema DBs use `och`; this tool targets the current schema.
 
-## 安全约束
+## Security constraints
 
-- 代码里没有 INSERT/UPDATE/DELETE/DDL。
-- 不写文件、不发网络请求。
-- 输出可能包含历史对话内容：按需 `--limit` / `--max-chars`，不要把整段历史灌进上下文。
+- No INSERT/UPDATE/DELETE/DDL anywhere in the code.
+- Writes no files and makes no network requests.
+- Output may contain past conversation: use `--limit` / `--max-chars` as needed; do not pour whole histories into context.
 
-## 注意
+## Notes
 
-- `seq` 会因 compaction 出现空洞；`show --seq-from/--seq-to` 只返回实际存在的消息，
-  末尾 `(N message(s))` 是真实条数。
-- `search` 的 `--limit` 是命中会话数，不是扫描行数。
-- 需要完整工具输出时用 `show --full`；极长输出仍可能被 opencode 自身落盘，DB 里只存摘要/指针。
+- `seq` has gaps after compaction; `show --seq-from/--seq-to` returns only messages that actually exist,
+  and the trailing `(N message(s))` is the real count.
+- `search --limit` counts matching sessions, not scanned rows.
+- Use `show --full` when you need complete tool output; very long output may still be spilled to disk by opencode itself, leaving only a summary/pointer in the DB.

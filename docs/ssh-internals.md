@@ -1,48 +1,48 @@
-# SSH 工具实现坑与维护笔记（rsh / wsh / sess / ssh-unlock）
+# SSH tool implementation pitfalls and maintenance notes (rsh / wsh / sess / ssh-unlock)
 
-> 这是原 `sshkit` 仓库 AGENTS.md 的完整保留版：协议细节、缓存、容器探测、已知坑。
-> 用法见 [`ssh.md`](ssh.md)，仓库约定见 [`../AGENTS.md`](../AGENTS.md)。
+> This is the fully preserved version of the original `sshkit` repository's AGENTS.md: protocol details, caching, container probing, known pitfalls.
+> Usage in [`ssh.md`](ssh.md), repository conventions in [`../AGENTS.md`](../AGENTS.md).
 >
-> 注：容器映射文件路径沿用历史名 `~/.config/sshkit/containers`（`SSHKIT_CONTAINERS` 可覆盖），
-> 为兼容已部署机器不改名；缓存同理为 `~/.cache/sshkit`。
+> Note: the container mapping file path keeps the historical name `~/.config/sshkit/containers` (`SSHKIT_CONTAINERS` overrides it),
+> unchanged for compatibility with already-deployed machines; the cache likewise remains `~/.cache/sshkit`.
 
-## 目录
-- `bin/rsh`：Linux 目标单条命令直通。`rsh host` 交互（自动 `exec bash -l`）；`rsh host <cmd>`；`rsh -f host <file|->` 把本地脚本喂 `bash --noprofile --norc -s`；`rsh -s host <cmd>` 加 `sudo -n`（**只接受单条命令**，复合命令 exit 2）；`rsh -n` 用远端原生 shell；`rsh --sess` 走 sess。命令本地 base64 后远端解码，绕开引号地狱。非 `-n` 模式远端自动前置 `~/.local/bin` 到 PATH，并在命令涉及 git/ssh/scp/sftp/rsync 时自愈远端 ssh-agent（`RSH_AGENT=auto|always|off`，`RSH_NO_AGENT_FIX=1` 关闭）。**droidspaces 容器直连**：默认 `rsh host` 停在宿主 shell，不探测；进容器用 `-C`（有映射用映射，否则现探单容器）、`-c NAME`、或容器 sshd 的独立别名（首选，scp/sess 全语义）。映射文件 `~/.config/sshkit/containers` 行格式 `<host><空白><容器名>[<TAB><ds路径>]`（容器名可含空格），只在进容器时生效；缓存 `~/.cache/sshkit/<host>.container`（`-R` 刷新），`RSH_AUTODETECT=1` 恢复「单容器自动进」，`rsh containers <host>` 探测+刷新，`-H`/`RSH_HOST_SHELL=1` 强制宿主。容器模式跳过宿主 PATH/agent 前导；`--sess` 不兼容（exit 2）。
-- `bin/rshc`：`exec rsh -C "$@"` 的薄包装（与 rsh 同目录则用同目录的 rsh），只用于进 droidspaces 容器；常规 `rsh host` 仍落宿主 shell。`install.sh` 一并安装。
-- `bin/wsh`：Windows 目标。三种解释器：默认跟随远端 `DefaultShell`（pwsh 7 / 5.1 / cmd，首次探测后缓存 `~/.cache/wsh/<host>.shell`，`wsh kind [--reset] <host>` 可查），`--shell pwsh|ps5|cmd`（别名 `--pwsh`/`--ps5`/`--cmd`）显式切换；跨解释器走 `pwsh.exe|powershell.exe -NoProfile -EncodedCommand <UTF-16LE base64>`，cmd 在 PS 下包成 `& cmd.exe /d /c '...'`（多行自动折成 ` & `，`goto`/label 不可用），子进程执行不保留 `cd`/`$env:`。输出统一强制 UTF-8（PS5.1 快路径也注入编码设置，cmd 含非 ASCII 时前置 `chcp 65001`）。默认 shell 已是 pwsh 时脚本 base64 后 `& ([scriptblock]::Create(...))`，不嵌套子进程；`wsh -f host <file|->`；本地 ssh-agent 与 `rsh` 同套探测+自愈（`WSH_AGENT=auto|off`、`WSH_NO_AGENT_FIX=1`，健康时跳过 `ssh-unlock`）。
-- `bin/sess`：每 host 一个 keeper 守护进程持 `ssh -T`，单条命令约 45ms（Windows 从 400ms 降下来），`cd`/env 跨命令保留。`sess run <host> [--new]`、`list`、`stop [host]`、`kind [--reset] <host>`。
-- `bin/ssh-unlock`：幂等解锁 ssh-agent（未解锁时用 `$SSH_PASS` 自动 `ssh-add`，不落盘）。
-- `systemd/ssh-agent.service`：user unit，`ExecStart=/usr/bin/ssh-agent -D -a %h/.ssh/agent.sock`。
-- `install.sh`：`--agent` 装 agent unit。
+## Contents
+- `bin/rsh`: single-command pass-through to Linux targets. `rsh host` interactive (auto `exec bash -l`); `rsh host <cmd>`; `rsh -f host <file|->` feeds a local script to `bash --noprofile --norc -s`; `rsh -s host <cmd>` adds `sudo -n` (**single command only**, compound commands exit 2); `rsh -n` uses the remote native shell; `rsh --sess` goes through sess. Commands are base64-encoded locally and decoded remotely, avoiding quote hell. Non-`-n` mode automatically prepends `~/.local/bin` to PATH and self-heals the remote ssh-agent when the command involves git/ssh/scp/sftp/rsync (`RSH_AGENT=auto|always|off`, disabled by `RSH_NO_AGENT_FIX=1`). **droidspaces container direct access**: plain `rsh host` stays on the host shell and does not probe; the preferred way in is the container sshd's dedicated alias (full scp/sess semantics); the legacy `-C` wrapper remains available (mapping if present, otherwise probe a single container), while `-c NAME` is **deprecated**. Mapping file `~/.config/sshkit/containers` line format `<host><whitespace><container>[<TAB><ds path>]` (container names may contain spaces), applied only when entering a container; cache `~/.cache/sshkit/<host>.container` (`-R` refreshes), `RSH_AUTODETECT=1` restores "auto-enter a single container", `rsh containers <host>` probes and refreshes, `-H`/`RSH_HOST_SHELL=1` forces the host. Container mode skips the host PATH/agent preamble; `--sess` is incompatible (exit 2).
+- `bin/rshc`: thin `exec rsh -C "$@"` wrapper (uses the rsh from the same directory when present), legacy/compat path for entering droidspaces containers only; regular `rsh host` still lands on the host shell. Installed by `install.sh` as well.
+- `bin/wsh`: Windows targets. Three interpreters: default follows the remote `DefaultShell` (pwsh 7 / 5.1 / cmd, cached after first probe in `~/.cache/wsh/<host>.shell`, inspectable with `wsh kind [--reset] <host>`), `--shell pwsh|ps5|cmd` (aliases `--pwsh`/`--ps5`/`--cmd`) switches explicitly; cross-interpreter runs `pwsh.exe|powershell.exe -NoProfile -EncodedCommand <UTF-16LE base64>`, cmd under PS is wrapped as `& cmd.exe /d /c '...'` (multi-line auto-folded into ` & `, `goto`/labels unavailable), and child-process execution does not preserve `cd`/`$env:`. Output is always forced to UTF-8 (the PS5.1 fast path injects encoding settings too, and cmd prepends `chcp 65001` for non-ASCII). When the default shell is already pwsh, the script is base64-encoded into `& ([scriptblock]::Create(...))` with no nested child process; `wsh -f host <file|->`; local ssh-agent uses the same probe + self-healing scheme as `rsh` (`WSH_AGENT=auto|off`, `WSH_NO_AGENT_FIX=1`, skipping `ssh-unlock` when healthy).
+- `bin/sess`: one keeper daemon per host holding `ssh -T`, ~45 ms per command (Windows dropped from 400 ms), `cd`/env preserved across commands. `sess run <host> [--new]`, `list`, `stop [host]`, `kind [--reset] <host>`.
+- `bin/ssh-unlock`: idempotently unlocks ssh-agent (uses `$SSH_PASS` to run `ssh-add` automatically when locked; never written to disk).
+- `systemd/ssh-agent.service`: user unit, `ExecStart=/usr/bin/ssh-agent -D -a %h/.ssh/agent.sock`.
+- `install.sh`: `--agent` installs the agent unit.
 
-## 约定
-- **改这些工具请在本仓库改**；`install.sh` 以 symlink 安装，改完立即生效（不要直接改 `~/.local/bin`）。
-- **`wsh` 默认走 sess 常驻会话**（实测 70-120 ms/条）。`--direct` 才是强制一次性 ssh（0.4 s～30 s 握手），只在需要干净会话时用。
-- **禁止「写 .ps1 落地再用 `powershell.exe -File` 执行」**（用户 2026-11-05：会在交互桌面弹蓝窗）。`wsh` 从不写 .ps1，两条正路：`wsh host -f - <<'PS' … PS`（stdin 内联）或 `wsh -f host ./x.ps1`（本地读、远端 session 0 执行、无窗口）。脚本 >20KB 才落文件：`scp` 上去后 `wsh host '& C:\path\x.ps1'`（同样无窗口）。确实要在交互桌面隐形执行才用 `Start-Process -WindowStyle Hidden` 或计划任务「不管用户是否登录都运行」（session 0）。
-- sess 唯一的故障模式是 **keeper 变陈旧**：现象是每条命令几十秒（实测 147 s）。修法固定三步：`sess run <host> 1` 两次看耗时 → `sess stop <host>` → 再测。**不要退回裸 ssh。**
-- README 与脚本**保持脱敏**：示例主机写 `linux-host` / `win-host`，不写真实别名、IP、用户名。
-- 一律显式落 bash（远端登录 shell 可能是 zsh）：`rsh`/`sess` 已内置 `bash --noprofile --norc`。
-- `rsh` 远端跑 `bash --noprofile --norc`，但非 `-n` 模式会先做一段前导：PATH 前置 `~/.local/bin`（存在才加）+ 按需自愈远端 ssh-agent。这段前导和用户命令拼在**同一条**远端命令里（base64 同一个 payload），所以不增加 ssh 往返；`-n` 只跑 agent 前导，PATH 保持原生。
-- **容器模式（droidspaces）不跑任何宿主前导**：容器里没有 `~/.local/bin/ssh-unlock`/agent socket，跑了只会误报；容器内命令一律 `bash --noprofile --norc`。
-- 容器已跑自己的 sshd 时（独立端口/别名，如 `ctr-host`）**优先直连那个别名**：`scp`/`sess`/ControlMaster 全套语义都在，且比每次 `droidspaces run` 快（~90ms vs 100–200ms）；没有别名时用 `rshc host`（= `rsh -C host`），它不依赖容器 sshd 的端口；`rsh` 的包装模式只是容器没 sshd 时的兜底。
+## Conventions
+- **Edit these tools in this repository**; `install.sh` installs symlinks so changes take effect immediately (do not edit `~/.local/bin` directly).
+- **`wsh` uses the persistent sess session by default** (measured 70-120 ms per command). Only `--direct` forces one-shot ssh (0.4 s–30 s handshake); use it only when a clean session is needed.
+- **Never "write a .ps1 to disk and execute it with `powershell.exe -File`"** (user, 2026-11-05: it pops up a blue window on the interactive desktop). `wsh` never writes .ps1 files; two proper paths: `wsh host -f - <<'PS' … PS` (inline via stdin) or `wsh -f host ./x.ps1` (read locally, executed in remote session 0, no window). Only scripts >20KB need a file: `scp` it up, then `wsh host '& C:\path\x.ps1'` (also windowless). Use `Start-Process -WindowStyle Hidden` or a scheduled task "run whether user is logged on or not" (session 0) only when truly hidden execution on the interactive desktop is required.
+- sess's only failure mode is a **stale keeper**: the symptom is tens of seconds per command (147 s measured). The fix is always three steps: `sess run <host> 1` twice to compare timings → `sess stop <host>` → measure again. **Do not fall back to bare ssh.**
+- README and scripts **stay sanitized**: example hosts are `linux-host` / `win-host`, never real aliases, IPs or usernames.
+- Always land explicitly in bash (the remote login shell may be zsh): `rsh`/`sess` already build in `bash --noprofile --norc`.
+- `rsh` runs `bash --noprofile --norc` remotely, but non-`-n` mode first runs a preamble: prepend `~/.local/bin` to PATH (only if it exists) + heal the remote ssh-agent on demand. The preamble and the user command are concatenated in the **same** remote command (one base64 payload), so no extra ssh round trip; `-n` runs only the agent preamble and keeps PATH native.
+- **Container mode (droidspaces) runs no host preamble**: the container has no `~/.local/bin/ssh-unlock` or agent socket, and running it would only cause false reports; container commands always use `bash --noprofile --norc`.
+- When the container already runs its own sshd (dedicated port/alias, e.g. `ctr-host`), **prefer connecting to that alias**: `scp`/`sess`/ControlMaster full semantics are available, and it is faster than `droidspaces run` each time (~90ms vs 100–200ms); without an alias use `rshc host` (= `rsh -C host`), which does not depend on the container sshd port; `rsh` wrapper mode is only the legacy/compat fallback for containers without sshd.
 
-## 已知坑（改协议/改实现必读）
-- **远端 agent 的死法**：`~/.ssh/agent.sock` 是陈旧 socket（`srw-------`）而 unit 已 failed —— `ssh-agent -D -a` 遇到已存在的 socket 会 exit 1，`~/.ssh/config` 的 `IdentityAgent` 指向它，于是所有 git/ssh 都 `Permission denied (publickey)`，报错完全不指向真因。`rsh` 已内置自愈（`ssh-add -l` rc=2 → `rm -f` socket → `systemctl --user restart ssh-agent` → 等 1s 内起来 → ssh-unlock）。远端 `SSH_PASS` 只在 `~/.bashrc`，非交互 shell 读不到，所以解锁要借 `bash -ic`。本地同一套故障也由 `rsh` 修（条件：socket 存在或本机有 `~/.config/systemd/user/ssh-agent.service`）。
-- `rsh -s` 只给单条命令加 `sudo -n`：复合命令（`;` `&&` `|`）直接 exit 2（`sudo -n bash -c` 会被 sudoers 按路径拒掉，硬套只会换成另一种误导报错）。
-- **droidspaces 容器探测**（v7.1.0）：二进制不在 PATH（固定 `/data/local/Droidspaces/bin/droidspaces`），**没有 `list`**，靠 `show` 的 UTF-8 制表框解析（`awk -F'│'` 取 NAME/PID）；容器名可含空格，靠全局 `-n NAME` 选容器，`run --` 后面才是命令。`enter` 在 stdin 被管道时挂住，一律用 `run -- bash -l`。
-- 容器探测**只在需要时做一次**：成功的单容器写 `名<TAB>路径` 缓存，0 容器/无 droidspaces 写 `none`，**ssh 失败不写缓存**（否则一次网络抖动会永久禁用容器）。多容器不猜：列候选 `exit 2`，用映射/`-c` 指定。
-- 映射文件用**最后一个 TAB** 分隔可选 droidspaces 路径，TAB 前为容器名（因此名字里的空格安全；行尾空白被 trim）。`--sess` + 容器包装直接 exit 2，keeper 在宿主，改用容器 sshd 别名或去掉 `--sess`。
-- **容器 sshd 与端口**：容器内的 sshd 是它自己的 `ssh.service`（systemd，enabled），容器起来才有端口；`net_mode=host` 共享 netns 时与 Android sshd 必须错开（实测某机 Android 8022 / 容器 22）。容器不自启则重启后没有 22：把 `container.config` 的 `run_at_boot` 改 `1`（先备份，文件头注明可能被自动重写），droidspaces 的 Magisk 服务会等 `sys.boot_completed` + 网络就绪后自启，日志 `/data/local/Droidspaces/Logs/boot-module.log`。
-- `sess` 哨兵必须在 stdout 和 stderr 各写一份 `__END__<tok>:<rc>`（单哨兵会导致 stderr 偶发丢失）。
-- 本地 socket 帧格式 = `kind + 4 字节长度 + 数据`（`O`/`E`/`R`），socket 在 `~/.cache/sess/<host>.v3.sock`；改协议要改 `PROTO`。
-- 改过 `sess` 源码后旧 keeper 自动退役：`~/.cache/sess/<host>.sig` 存源码 `mtime:size` 指纹。某 host 突然从 45ms 变几百 ms → `sess stop <host>`。
-- 会话里执行 `exit` 会杀掉常驻 shell（rc=255），下次自动重建；两个 keeper 抢同一 socket 会导致 `cd`/env 莫名丢失，已用 pid 文件 + flock 互斥修掉（`live_keeper()`）。
-- `sess kind` 类型缓存会中毒（`~/.cache/sess/<host>.kind` 被存成 `windows`）：表现为 rc=1 且**零输出**、日志 `write failed: BrokenPipeError`。修法 `sess kind --reset <host>` 或删缓存 + `sess stop <host>`。探测失败不再落缓存，写管道失败会自动 respawn 重试一次。
-- Windows OpenSSH 下**嵌套 `pwsh`/`cmd` 的退出码一律被吞成 1**（只有本进程 `exit` 才透传）→ 别用 `ssh win 'powershell -Command ...'`；`-Command -` 读 stdin 也是 rc=1。`wsh` 已在脚本尾部显式 `exit` 并按需回传 `$LASTEXITCODE`，且设 `$PSStyle.OutputRendering='PlainText'`、强制 UTF-8。
-- 命令长度上限约 20KB（base64 后），更大先 scp 上去再执行。
+## Known pitfalls (must-read before changing protocol/implementation)
+- **How the remote agent dies**: `~/.ssh/agent.sock` is a stale socket (`srw-------`) while the unit has failed — `ssh-agent -D -a` exits 1 when the socket already exists, `IdentityAgent` in `~/.ssh/config` points at it, so all git/ssh calls return `Permission denied (publickey)` with an error that does not point at the real cause at all. `rsh` has built-in self-healing (`ssh-add -l` rc=2 → `rm -f` socket → `systemctl --user restart ssh-agent` → wait up to 1s for it to come up → ssh-unlock). Remote `SSH_PASS` lives only in `~/.bashrc`, which non-interactive shells do not read, so unlocking borrows `bash -ic`. The same local failure is also fixed by `rsh` (condition: socket exists or the machine has `~/.config/systemd/user/ssh-agent.service`).
+- `rsh -s` only adds `sudo -n` to a single command: compound commands (`;` `&&` `|`) exit 2 directly (`sudo -n bash -c` would be rejected by sudoers on path, and forcing it would only swap in a different misleading error).
+- **droidspaces container probing** (v7.1.0): the binary is not on PATH (fixed at `/data/local/Droidspaces/bin/droidspaces`), **has no `list`**, and is parsed from `show`'s UTF-8 box table (`awk -F'│'` to get NAME/PID); container names may contain spaces and are selected via global `-n NAME`, with the command after `run --`. `enter` hangs when stdin is piped, so always use `run -- bash -l`.
+- Container probing happens **once, only when needed**: a successful single-container probe writes `name<TAB>path` to cache, 0 containers / no droidspaces writes `none`, and **ssh failures are not cached** (otherwise one network blip would permanently disable containers). Multiple containers are never guessed: list candidates and exit 2, or pin with the mapping/`-c` (deprecated).
+- The mapping file uses the **last TAB** to separate the optional droidspaces path; everything before the TAB is the container name (so spaces in names are safe; trailing whitespace is trimmed). `--sess` + container wrapper exits 2 directly — the keeper lives on the host; use the container sshd alias or drop `--sess`.
+- **Container sshd and ports**: the sshd inside the container is its own `ssh.service` (systemd, enabled), and the port only exists once the container is up; with `net_mode=host` sharing the netns it must differ from Android's sshd (measured on one machine: Android 8022 / container 22). If the container does not autostart there is no 22 after a reboot: set `run_at_boot` to `1` in `container.config` (back up first; the file header notes it may be rewritten automatically), and droidspaces' Magisk service starts it after `sys.boot_completed` + network ready; log at `/data/local/Droidspaces/Logs/boot-module.log`.
+- `sess` sentinels must be written to both stdout and stderr as `__END__<tok>:<rc>` (a single sentinel leads to occasional stderr loss).
+- Local socket frame format = `kind + 4-byte length + data` (`O`/`E`/`R`), socket at `~/.cache/sess/<host>.v3.sock`; changing the protocol requires bumping `PROTO`.
+- After changing `sess` source the old keeper retires automatically: `~/.cache/sess/<host>.sig` stores the source `mtime:size` fingerprint. If a host suddenly goes from 45ms to hundreds of ms → `sess stop <host>`.
+- Running `exit` in a session kills the persistent shell (rc=255); it is rebuilt automatically next time. Two keepers racing for the same socket make `cd`/env mysteriously disappear; fixed with a pid file + flock mutex (`live_keeper()`).
+- The `sess kind` type cache can be poisoned (`~/.cache/sess/<host>.kind` stored as `windows`): symptom is rc=1 with **zero output** and `write failed: BrokenPipeError` in the log. Fix: `sess kind --reset <host>` or delete the cache + `sess stop <host>`. Failed probes are no longer cached, and write-pipe failures automatically respawn and retry once.
+- Under Windows OpenSSH, **nested `pwsh`/`cmd` exit codes are always swallowed into 1** (only an in-process `exit` propagates) → do not use `ssh win 'powershell -Command ...'`; `-Command -` reading stdin also gives rc=1. `wsh` already appends an explicit `exit` at the end of the script and returns `$LASTEXITCODE` as needed, and sets `$PSStyle.OutputRendering='PlainText'` and forces UTF-8.
+- Command length limit is about 20KB (after base64); `scp` larger ones up first and then execute.
 
-## 性能参考（本机实测）
-- Linux：`ssh` 有 ControlMaster 时 16ms，`sess` 44ms → **单条命令直接 ssh/rsh，批处理/需要状态才用 sess**。
-- Windows：`sess` 45ms vs 每次新连接 400ms（8.7 倍）。
-- droidspaces 容器（`rsh -C ...` 包装，Android 宿主 + `run --` 多一层 exec）：稳态 **90–92 ms**；首次探测 **164 ms**、`-R` 刷新 **234 ms**、冷连接首条 ~550 ms；同机宿主基线 46–84 ms。容器自带 sshd 直连时与普通 Linux 主机同级（~90 ms）。
-- **2026-11-01 实测**：keeper 陈旧时 `wsh --sess host 1` 单条 **147 s**；`sess stop host` 重建后同一命令 **49～51 ms**，`wsh host 1` 70～120 ms。→ 慢不是 sess 的锅，是 keeper 陈旧，重置即可。
+## Performance reference (measured locally)
+- Linux: `ssh` with ControlMaster 16ms, `sess` 44ms → **use direct ssh/rsh for single commands, sess only for batching or when state is needed**.
+- Windows: `sess` 45ms vs 400ms per new connection (8.7×).
+- droidspaces container (`rsh -C ...` wrapper, Android host + `run --` extra exec layer): steady state **90–92 ms**; first probe **164 ms**, `-R` refresh **234 ms**, cold-connection first command ~550 ms; same-machine host baseline 46–84 ms. Direct connection to the container's own sshd is on par with an ordinary Linux host (~90 ms).
+- **Measured 2026-11-01**: with a stale keeper `wsh --sess host 1` took **147 s** for one command; after rebuilding with `sess stop host` the same command took **49–51 ms**, and `wsh host 1` 70–120 ms. → Slowness is not sess's fault; it is a stale keeper, and resetting fixes it.

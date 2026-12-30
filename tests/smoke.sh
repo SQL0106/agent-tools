@@ -1,6 +1,6 @@
 #!/bin/sh
-# agent-tools 冒烟测试：语法检查 + 每个入口 --help + 两个只读自检。
-# 不联网、不改任何配置；sudo-run --check 只做诊断。
+# agent-tools smoke test: syntax checks + --help for every entry point + two read-only self-checks.
+# No network, no configuration changes; sudo-run --check is diagnostics only.
 set -u
 
 SRC=$(cd "$(dirname "$0")/.." && pwd)
@@ -9,7 +9,7 @@ fail=0
 ok()   { printf 'ok   %s\n' "$*"; }
 bad()  { printf 'FAIL %s\n' "$*"; fail=1; }
 
-# 语法
+# syntax
 for f in "$SRC"/bin/*; do
     [ -f "$f" ] || continue
     n=${f##*/}
@@ -21,25 +21,25 @@ for f in "$SRC"/bin/*; do
     esac
 done
 
-# 入口 --help（不安全支持 --help 的用等价安全用法）
+# --help for every entry (safe equivalent usage where --help is unsupported)
 for t in rsh rshc wsh sess ssh-unlock sudo-run session-search och mcpctl oc-update oc-pair module-new net-verify; do
     out=$("$BIN/$t" --help 2>&1); rc=$?
     first=$(printf '%s' "$out" | sed -n '1p')
     [ "$rc" -eq 0 ] && [ -n "$first" ] && ok "$t --help: $first" || bad "$t --help rc=$rc first=$first"
 done
 
-# 只读自检
+# read-only self-checks
 "$BIN/session-search" list --limit 1 >/dev/null 2>&1 && ok "session-search list" || bad "session-search list"
-# sudo-run --check 允许 rc≠0（无口令来源时），但只应输出结构化状态，不得含口令值
+# sudo-run --check may return rc!=0 (no password source), but must emit structured status only, never the value
 out=$("$BIN/sudo-run" --check 2>&1); rc=$?
 ok "sudo-run --check (rc=$rc)"
-bad_state=$(printf '%s\n' "$out" | sed -n 's/^SUDO_PASS *: *//p' | grep -vE '^(已设置（env）|未设置)$')
-[ -z "$bad_state" ] && ok "sudo-run 未打印口令值" || bad "sudo-run 输出含未预期值: $bad_state"
+bad_state=$(printf '%s\n' "$out" | sed -n 's/^SUDO_PASS *: *//p' | grep -vE '^(set \(env\)|not set)$')
+[ -z "$bad_state" ] && ok "sudo-run does not print the password value" || bad "sudo-run printed unexpected value: $bad_state"
 
-# module-new：唯一来源 = ~/projects/lsp-module-template
+# module-new: single source = ~/projects/lsp-module-template
 out=$(MODULE_NEW_TEMPLATE=/nonexistent "$BIN/module-new" "${TMPDIR:-/tmp}/mn-nope" --name X 2>&1); rc=$?
 [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q 'gh repo clone SQL0106/lsp-module-template' \
-    && ok "module-new 缺模板 rc=2 + 克隆提示" || bad "module-new 缺模板 rc=$rc/提示缺失"
+    && ok "module-new missing template: rc=2 + clone hint" || bad "module-new missing template rc=$rc/hint missing"
 if [ -d "$HOME/projects/lsp-module-template" ]; then
     p=$(mktemp -d "${TMPDIR:-/tmp}/mn-smoke.XXXXXX") || p=""
     if [ -n "$p" ] && "$BIN/module-new" "$p/gen" --name "Smoke Hook" --package com.smoke.hook >/dev/null 2>&1 \
@@ -48,18 +48,18 @@ if [ -d "$HOME/projects/lsp-module-template" ]; then
         && grep -q 'OUT="smoke-hook-' "$p/gen/build.sh" \
         && [ "$(ls "$p/gen/.github/workflows"/*.yml 2>/dev/null | wc -l)" -eq 3 ] \
         && ! grep -rqF 'com.example.lspmodule' "$p/gen"; then
-        ok "module-new 生成骨架（模板在）"
+        ok "module-new generates skeleton (template present)"
     else
-        bad "module-new 生成骨架（模板在）"
+        bad "module-new generates skeleton (template present)"
     fi
     [ -n "$p" ] && rm -rf "$p"
 fi
 
-# install.sh 备份冲突回归（假 HOME，不碰真实目录）
+# install.sh backup-conflict regression (fake HOME; never touches real directories)
 if "$SRC/tests/install-backup.sh"; then
-    ok "install.sh 备份冲突回归"
+    ok "install.sh backup-conflict regression"
 else
-    bad "install.sh 备份冲突回归"
+    bad "install.sh backup-conflict regression"
 fi
 
 exit "$fail"

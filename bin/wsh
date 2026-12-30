@@ -1,52 +1,52 @@
 #!/bin/sh
-# wsh —— Windows 目标专用 ssh 外壳（远端默认 shell 可以是 pwsh / Windows PowerShell / cmd）
+# wsh — ssh wrapper for Windows targets (the remote default shell may be pwsh / Windows PowerShell / cmd)
 #
-# 用法：
-#   wsh <host>                     # 交互登录
-#   wsh <host> '<代码>'             # 用「远端默认 shell」执行（多行也行，本地绝不做引号解析）
-#   wsh -f <host> <本地脚本>        # 执行本地脚本文件
-#   wsh -f <host> -                # 从 stdin 读脚本
-#   wsh --shell cmd <host> '<cmd>'  # 强制用 cmd.exe 执行（pwsh/ps5 同理）
-#   wsh --shell ps5 <host> '<代码>'  # 强制用 Windows PowerShell 5.1 执行
-#   wsh kind <host>                 # 查看缓存的默认解释器（--reset 重探）
-#   wsh --direct <host> '<代码>'     # 【默认禁用】仅测试 wsh 本身：WSH_ALLOW_DIRECT=1；日常必须走 sess
-#   wsh --sess <host> '<代码>'       # 兼容写法，等同默认
+# Usage:
+#   wsh <host>                     # interactive login
+#   wsh <host> '<code>'            # run with the "remote default shell" (multiline ok; never parsed locally)
+#   wsh -f <host> <local script>   # run a local script file
+#   wsh -f <host> -                # read the script from stdin
+#   wsh --shell cmd <host> '<cmd>' # force cmd.exe (same for pwsh/ps5)
+#   wsh --shell ps5 <host> '<code>' # force Windows PowerShell 5.1
+#   wsh kind <host>                # show the cached default interpreter (--reset to re-probe)
+#   wsh --direct <host> '<code>'   # DISABLED by default: wsh self-tests only, WSH_ALLOW_DIRECT=1; use sess normally
+#   wsh --sess <host> '<code>'     # compatibility spelling, same as the default
 #
-# 解释器：auto（默认）= 远端默认 shell；pwsh = PowerShell 7+；ps5 = Windows PowerShell 5.1；cmd = cmd.exe。
-#   首次用到某台主机时探测一次并存到 ~/.cache/wsh/<host>.shell（pwsh|ps5|cmd），之后零开销；
-#   换了 DefaultShell 用 `wsh kind --reset <host>` 重探。
-#   跨解释器执行走 `pwsh.exe|powershell.exe -NoProfile -EncodedCommand <utf16le-base64>`，引号/换行/中文全免转义。
-#   默认 shell 是 PowerShell 时 cmd 命令被包成 `& cmd.exe /d /c '...'`（单引号自动加倍）；默认是 cmd 时原样发送。
-#   `--shell` 切换会在子进程里跑，cd/env 不跨命令保留（sess 的会话状态只在同解释器时有效）。
+# Interpreter: auto (default) = remote default shell; pwsh = PowerShell 7+; ps5 = Windows PowerShell 5.1; cmd = cmd.exe.
+#   The first use on a host probes once and caches to ~/.cache/wsh/<host>.shell (pwsh|ps5|cmd); zero cost afterwards;
+#   after changing DefaultShell, re-probe with `wsh kind --reset <host>`.
+#   Cross-interpreter runs use `pwsh.exe|powershell.exe -NoProfile -EncodedCommand <utf16le-base64>`: quotes/newlines/non-ASCII need no escaping.
+#   With a PowerShell default shell, cmd commands are wrapped as `& cmd.exe /d /c '...'` (single quotes doubled); with a cmd default they are sent as-is.
+#   `--shell` switching runs in a child process, so cd/env do not persist across commands (sess state only holds within one interpreter).
 #
-# 默认 = sess 常驻会话（实测 49～51 ms/条，直连 0.4 s～30 s 握手）。
-# 唯一风险：keeper 变陈旧时每条命令都会退化（曾实测 147 s）。健康检查就一条：
-#   sess run <host> 1  连跑两次；第二次应在 100 ms 内。慢就先 `sess stop <host>` 重建。
-# 默认永远走 sess；--direct 已默认禁用，仅测试 wsh 本身时用 WSH_ALLOW_DIRECT=1 临时放行。
+# Default = a persistent sess session (measured 49–51 ms/command vs 0.4 s–30 s handshake for direct).
+# Only risk: a stale keeper degrades every command (147 s measured once). Health check is one line:
+#   sess run <host> 1 twice in a row; the second should finish within 100 ms. If slow, rebuild with `sess stop <host>`.
+# The default always goes through sess; --direct is disabled by default and only allowed for wsh self-tests via WSH_ALLOW_DIRECT=1.
 #
-# 为什么不再用 `ssh win 'powershell -Command "..."'`：
-#   1) 脚本本地转 base64，只由远端默认 shell 解码执行 —— 引号、$、反引号、换行、中文全免转义
-#   2) 不嵌套子进程：Windows OpenSSH 下嵌套 pwsh/cmd 的退出码一律被吞成 1，只有本进程 exit 才透传
-#   3) 输出编码强制 UTF-8（中文不乱码），吞掉 CLIXML / progress 噪声
-#   4) 尾部显式 `exit`，所以 $LASTEXITCODE / 非终止错误都能变成真实退出码
+# Why `ssh win 'powershell -Command "..."'` is gone:
+#   1) the script is base64-encoded locally and decoded only by the remote default shell — quotes, $, backticks, newlines, non-ASCII all need no escaping
+#   2) no nested child process: under Windows OpenSSH a nested pwsh/cmd swallows the exit code into 1; only this process's own exit passes through
+#   3) output is forced to UTF-8 (no mojibake) and CLIXML / progress noise is dropped
+#   4) an explicit trailing `exit`, so $LASTEXITCODE / non-terminating errors become a real exit code
 #
-# 注意：脚本上限约 20KB（Windows 命令行长度限制）。更大请先 scp 上去再执行。
-# 本工具不写任何 .ps1 文件，脚本全部内联（远端 %TEMP% 里不会有残留）。
+# Note: scripts are limited to about 20 KB (Windows command-line limit). For more, scp it over and run it.
+# This tool never writes a .ps1 file; scripts stay inline (nothing is left in the remote %TEMP%).
 #
-# 本地 ssh-agent：先内联 `ssh-add -l` 判定（~6ms），健康就不再调 ssh-unlock（省 ~25ms）；
-# socket 陈旧 / agent 已死（rc=2）时就地 rm+重启+解锁，失败只在 stderr 打一行诊断。
-# 控制：WSH_AGENT=auto|off（默认 auto），WSH_NO_AGENT_FIX=1 彻底关闭。
+# Local ssh-agent: probe inline with `ssh-add -l` first (~6ms); when healthy, ssh-unlock is not called (saves ~25ms);
+# on a stale socket / dead agent (rc=2) rm+restart+unlock in place; failures print one diagnostic line to stderr.
+# Control: WSH_AGENT=auto|off (default auto), WSH_NO_AGENT_FIX=1 disables it entirely.
 
 set -u
 
 PROLOGUE='$ProgressPreference="SilentlyContinue"
 $ErrorActionPreference="Continue"
 if ($PSVersionTable.PSVersion.Major -lt 7) {
-    # Windows PowerShell 5.1 默认按 ANSI/CLIXML 输出，必须显式转 UTF-8
+    # Windows PowerShell 5.1 outputs ANSI/CLIXML by default; force UTF-8 explicitly
     try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}
     try { $OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}
 } else {
-    # pwsh 7 管道输出本来就是 UTF-8 no-BOM；再赋一次 Console.OutputEncoding 会白白多花约 280ms
+    # pwsh 7 pipeline output is already UTF-8 no-BOM; re-assigning Console.OutputEncoding would waste ~280ms
     try { $PSStyle.OutputRendering = "PlainText" } catch {}
 }'
 
@@ -58,24 +58,25 @@ if (-not $__ok) {
 }
 exit 0'
 
-# PS5 快路径专用：默认 shell 就是 PS5 时不会注入 PROLOGUE，但编码仍必须强制 UTF-8，
-# 否则中文 Windows（控制台代码页 936）输出的就是 GBK —— 机器能猜、人读是乱码。
-# 单行、不定义变量；实测在 `chcp 936` 环境下能把输出转回 UTF-8。
+# PS5 fast path only: when the default shell is PS5 the PROLOGUE is not injected, but the encoding
+# must still be forced to UTF-8, otherwise a CJK Windows console (code page 936) emits GBK — guessable
+# to machines, mojibake to humans. One line, defines no variables; verified to convert output back to
+# UTF-8 under `chcp 936`.
 PS5_ENC='try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; $OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}'
 
-# ---- 远端命令构造 ---------------------------------------------------------
+# ---- remote command construction -------------------------------------------
 
 mkcmd() {
-    # $1 = PowerShell 脚本文本；输出一条不含双引号的远端命令（默认 shell 是 PowerShell 时用）
+    # $1 = PowerShell script text; print a remote command without double quotes (used when the default shell is PowerShell)
     b64=$(printf '%s' "$1" | base64 -w0)
     printf '%s' "& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$b64'))))"
 }
 
 mkcmd_ps() {
-    # $1 = exe 名（pwsh.exe / powershell.exe），$2 = PowerShell 脚本文本
-    # 输出跨解释器命令；脚本按 UTF-16LE 编码，完全绕开 Windows 命令行引号规则
+    # $1 = exe name (pwsh.exe / powershell.exe), $2 = PowerShell script text
+    # prints a cross-interpreter command; the script is UTF-16LE encoded, bypassing Windows CLI quoting entirely
     if ! command -v iconv >/dev/null 2>&1; then
-        echo "wsh: 跨解释器执行需要 iconv（Debian: apt install libc-bin）" >&2
+        echo "wsh: cross-interpreter execution needs iconv (Debian: apt install libc-bin)" >&2
         exit 2
     fi
     _b64=$(printf '%s' "$2" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)
@@ -83,29 +84,29 @@ mkcmd_ps() {
 }
 
 cmd_flatten() {
-    # cmd /c 只认第一条命令行：多行脚本必须折叠成 `a & b`
-    # （真正的批处理控制流 goto/label 不支持，需要就用 `wsh --shell cmd host 'C:\path\x.cmd'`）
+    # cmd /c honours only the first command line: multiline scripts must be folded into `a & b`
+    # (real batch control flow goto/label is unsupported; use `wsh --shell cmd host 'C:\path\x.cmd'` for that)
     printf '%s\n' "$1" | awk '{ sub(/\r$/, "") } NF == 0 { next } { if (n++) printf " & "; printf "%s", $0 }'
 }
 
-# 只在真含非 ASCII 字节时才动代码页（纯 ASCII 命令不付任何开销）
+# touch the code page only when non-ASCII bytes are present (pure ASCII commands pay nothing)
 needs_utf8() {
     printf '%s' "$1" | LC_ALL=C grep -q '[^[:print:][:space:]]'
 }
 
 ps_wrap_cmd() {
-    # $1 = cmd.exe 命令文本；输出在 PowerShell 里执行它的代码（单引号加倍）
+    # $1 = cmd.exe command text; print PowerShell code that runs it (single quotes doubled)
     _txt=$(cmd_flatten "$1")
-    # 中文 Windows 的 cmd 控制台代码页是 936 → 子进程按 GBK 输出；先切到 65001
+    # a CJK Windows cmd console uses code page 936 → child processes emit GBK; switch to 65001 first
     if needs_utf8 "$_txt"; then _txt="chcp 65001>nul & $_txt"; fi
     _esc=$(printf '%s' "$_txt" | sed "s/'/''/g")
     printf "& cmd.exe /d /c '%s'" "$_esc"
 }
 
-# ---- 默认解释器探测 -------------------------------------------------------
+# ---- default interpreter detection -----------------------------------------
 
 detect_shell() {
-    # 成功时输出 pwsh|ps5|cmd 并写缓存；失败 return 1
+    # on success print pwsh|ps5|cmd and write the cache; return 1 on failure
     _sf="$HOME/.cache/wsh/$host.shell"
     if [ -f "$_sf" ]; then
         _k=$(cat "$_sf" 2>/dev/null)
@@ -118,7 +119,7 @@ detect_shell() {
         7*) _k=pwsh ;;
         5*|4*|3*|2*) _k=ps5 ;;
         *)
-            # 不是 PowerShell：再确认是不是 cmd（ssh 到 POSIX 机也会落到这里，按透传处理）
+            # not PowerShell: check for cmd (ssh to a POSIX box lands here too and is passed through)
             _out=$(timeout 30 ssh -T -o ConnectTimeout=10 "$host" 'echo WSH_CMD_OK' 2>/dev/null) || _out=""
             case "$_out" in
                 *WSH_CMD_OK*) _k=cmd ;;
@@ -128,11 +129,11 @@ detect_shell() {
     esac
     mkdir -p "$HOME/.cache/wsh" 2>/dev/null
     printf '%s\n' "$_k" > "$_sf" 2>/dev/null
-    rm -f "$HOME/.cache/wsh/$host" 2>/dev/null   # 旧版一次性探针文件
+    rm -f "$HOME/.cache/wsh/$host" 2>/dev/null   # legacy one-shot probe file
     printf '%s\n' "$_k"
 }
 
-# ---- 参数 ----------------------------------------------------------------
+# ---- arguments ------------------------------------------------------------
 
 mode=arg
 use_sess=1
@@ -146,7 +147,7 @@ while [ $# -gt 0 ]; do
         -S|--sess) use_sess=1; shift ;;
         --direct|--no-sess) use_sess=0; shift ;;
         --shell)
-            [ $# -ge 2 ] || { echo "wsh: --shell 需要参数（auto|pwsh|ps5|cmd）" >&2; exit 2; }
+            [ $# -ge 2 ] || { echo "wsh: --shell requires an argument (auto|pwsh|ps5|cmd)" >&2; exit 2; }
             shell_sel=$2; shift 2 ;;
         --shell=*) shell_sel=${1#--shell=}; shift ;;
         --pwsh|--ps7) shell_sel=pwsh; shift ;;
@@ -154,23 +155,23 @@ while [ $# -gt 0 ]; do
         --cmd) shell_sel=cmd; shift ;;
         -h|--help) eval "$HELP"; exit 0 ;;
         --) shift; break ;;
-        -*) echo "wsh: 未知选项 $1" >&2; exit 2 ;;
+        -*) echo "wsh: unknown option $1" >&2; exit 2 ;;
         *) break ;;
     esac
 done
 
-# ---- 硬防线 1：--direct 默认禁用 -----------------------------------------
-# 理由：sess ≈50ms/条；--direct 每条重握手 0.4–30s，慢 8–600 倍。
-# 仅测试 wsh 本身才允许 WSH_ALLOW_DIRECT=1；--direct 与 -f 永远非法组合。
+# ---- hard guard 1: --direct is disabled by default ------------------------
+# Reason: sess ≈50ms/command; --direct re-handshakes per command (0.4–30s), i.e. 8–600× slower.
+# WSH_ALLOW_DIRECT=1 is for wsh self-tests only; --direct with -f is always invalid.
 if [ "$use_sess" = 0 ]; then
     if [ "${WSH_ALLOW_DIRECT:-0}" != "1" ]; then
-        echo "wsh: --direct 已禁用（日常走 sess，约 50ms/条；--direct 0.4–30s/条）。" >&2
-        echo "      仅测试 wsh 本身：WSH_ALLOW_DIRECT=1 wsh --direct <host> '<代码>'" >&2
+        echo "wsh: --direct is disabled (use sess, ~50ms/command; --direct is 0.4–30s/command)." >&2
+        echo "      for wsh self-tests only: WSH_ALLOW_DIRECT=1 wsh --direct <host> '<code>'" >&2
         exit 2
     fi
     if [ "$mode" = file ]; then
-        echo "wsh: 非法组合：--direct 不能与 -f 同用（--direct 会把 -f 当主机名）。" >&2
-        echo "      跑脚本：wsh -f <host> <file>；直连：wsh --direct <host> '<代码>'" >&2
+        echo "wsh: invalid combination: --direct cannot be used with -f (--direct treats -f as the host name)." >&2
+        echo "      run a script: wsh -f <host> <file>; direct: wsh --direct <host> '<code>'" >&2
         exit 2
     fi
 fi
@@ -180,7 +181,7 @@ case "$shell_sel" in
     ps7|pwsh7|7) shell_sel=pwsh ;;
     powershell|powershell5|ps51|5) shell_sel=ps5 ;;
     cmd.exe) shell_sel=cmd ;;
-    *) echo "wsh: --shell 只接受 auto|pwsh|ps5|cmd（收到 $shell_sel）" >&2; exit 2 ;;
+    *) echo "wsh: --shell accepts only auto|pwsh|ps5|cmd (got $shell_sel)" >&2; exit 2 ;;
 esac
 
 # `wsh kind [--reset] <host>`
@@ -188,7 +189,7 @@ if [ "${1:-}" = "kind" ]; then
     shift
     _reset=0
     [ "${1:-}" = "--reset" ] && { _reset=1; shift; }
-    [ $# -ge 1 ] || { echo "wsh: kind 需要主机名" >&2; exit 2; }
+    [ $# -ge 1 ] || { echo "wsh: kind requires a host name" >&2; exit 2; }
     host=$1
     _sf="$HOME/.cache/wsh/$host.shell"
     [ "$_reset" = 1 ] && { rm -f "$_sf" "$HOME/.cache/wsh/$host"; }
@@ -196,15 +197,16 @@ if [ "${1:-}" = "kind" ]; then
         cat "$_sf"
         exit 0
     fi
-    detect_shell || { echo "wsh: 无法判断 $host 的默认 shell" >&2; exit 3; }
+    detect_shell || { echo "wsh: cannot determine the default shell of $host" >&2; exit 3; }
     exit 0
 fi
 
 [ $# -ge 1 ] || { eval "$HELP"; exit 2; }
 host=$1; shift
 
-# 本地 ssh-agent：健康时不 fork ssh-unlock（省 ~25ms），坏了就地自愈（与 rsh 同一套故障）。
-# 只碰「本机自己的常驻 agent」：SSH_AUTH_SOCK 指向转发 agent 时绝不删/重启。
+# Local ssh-agent: when healthy, do not fork ssh-unlock (saves ~25ms); when broken, heal in place
+# (same failure mode as rsh). Only touch the local persistent agent: never delete or restart anything
+# when SSH_AUTH_SOCK points at a forwarded agent.
 _wsh_agent=${WSH_AGENT:-auto}
 if [ "${WSH_NO_AGENT_FIX:-0}" != 1 ] && [ "$_wsh_agent" != off ] && command -v ssh-add >/dev/null 2>&1; then
     _wsh_sock="$HOME/.ssh/agent.sock"
@@ -234,7 +236,7 @@ if [ "${WSH_NO_AGENT_FIX:-0}" != 1 ] && [ "$_wsh_agent" != off ] && command -v s
         ssh-add -l >/dev/null 2>&1; _wsh_rc=$?
     fi
     if [ "$_wsh_rc" -ne 0 ] && { [ -e "$_wsh_sock" ] || [ -f "$HOME/.config/systemd/user/ssh-agent.service" ]; }; then
-        echo "wsh: 本地 ssh-agent 无可用身份（socket=${SSH_AUTH_SOCK:-未设置}），连接会 publickey 失败；修复: rm -f ~/.ssh/agent.sock && systemctl --user restart ssh-agent && ssh-unlock" >&2
+        echo "wsh: local ssh-agent has no usable identity (socket=${SSH_AUTH_SOCK:-unset}); the connection will fail with publickey; fix: rm -f ~/.ssh/agent.sock && systemctl --user restart ssh-agent && ssh-unlock" >&2
     fi
     unset _wsh_sock _wsh_rc _wsh_w
 fi
@@ -243,11 +245,11 @@ unset _wsh_agent
 case "$mode" in
     file)
         src=${1:-}
-        [ -n "$src" ] || { echo "wsh: -f 需要脚本路径（用 - 表示 stdin）" >&2; exit 2; }
+        [ -n "$src" ] || { echo "wsh: -f requires a script path (use - for stdin)" >&2; exit 2; }
         if [ "$src" = "-" ]; then
             body=$(cat)
         else
-            [ -r "$src" ] || { echo "wsh: 读不到 $src" >&2; exit 2; }
+            [ -r "$src" ] || { echo "wsh: cannot read $src" >&2; exit 2; }
             body=$(cat "$src")
         fi
         ;;
@@ -259,20 +261,20 @@ case "$mode" in
         ;;
 esac
 
-# ---- 决定用哪个解释器执行 body -------------------------------------------
+# ---- pick the interpreter that runs body -----------------------------------
 
 def_kind=$(detect_shell) || {
-    echo "wsh: 无法判断 $host 的默认 shell（既不是 PowerShell 也不是 cmd）" >&2
-    echo "     可显式指定：wsh --shell cmd|pwsh|ps5 $host '<命令>'" >&2
-    echo "     若远端默认 shell 不是 pwsh，可在 Windows 上改回：" >&2
+    echo "wsh: cannot determine the default shell of $host (neither PowerShell nor cmd)" >&2
+    echo "     specify it explicitly: wsh --shell cmd|pwsh|ps5 $host '<command>'" >&2
+    echo "     if the remote default shell is not pwsh, restore it on Windows with:" >&2
     echo "       New-ItemProperty -Path 'HKLM:\\SOFTWARE\\OpenSSH' -Name DefaultShell -Value 'C:\\Program Files\\PowerShell\\7\\pwsh.exe' -PropertyType String -Force; Restart-Service sshd" >&2
     exit 3
 }
 
 if [ "$shell_sel" = auto ]; then target=$def_kind; else target=$shell_sel; fi
 
-run_raw=0          # 1 = 直接把 body 当远端命令发（默认 shell 就是 cmd）
-ps_code=""         # target 是 PowerShell 家族时，要交给默认 shell 的 PS 代码
+run_raw=0          # 1 = send body as the remote command directly (the default shell is cmd)
+ps_code=""         # when target is a PowerShell family, the PS code handed to the default shell
 
 case "$target" in
     cmd)
@@ -291,7 +293,7 @@ case "$target" in
         ;;
     ps5)
         if [ "$def_kind" = ps5 ]; then
-            # 快路径也强制 UTF-8：中文 Windows 上 PS5 默认按控制台代码页（936）输出
+            # the fast path also forces UTF-8: on CJK Windows PS5 defaults to the console code page (936)
             ps_code=$(printf '%s\n%s' "$PS5_ENC" "$body")
         else
             ps_code=$(mkcmd_ps powershell.exe "$(printf '%s\n%s' "$PROLOGUE" "$body")")
@@ -299,13 +301,13 @@ case "$target" in
         ;;
 esac
 
-# cmd 默认 shell 下 sess 的常驻 loop 是 PowerShell，用不了 → 回落一次性 ssh
+# with a cmd default shell, sess's resident loop is PowerShell and unusable → fall back to one-shot ssh
 if [ "$run_raw" = 1 ] && [ "$use_sess" -eq 1 ]; then
-    echo "wsh: 远端默认 shell 是 cmd，sess 协议不支持，回落一次性 ssh" >&2
+    echo "wsh: remote default shell is cmd, unsupported by the sess protocol; falling back to one-shot ssh" >&2
     use_sess=0
 fi
 
-# --sess：交给常驻会话执行（协议、base64、退出码都由 sess 负责）
+# --sess: hand over to the persistent session (sess owns the protocol, base64 and exit codes)
 if [ "$use_sess" -eq 1 ] && [ -n "$body" ]; then
     sess_bin=""
     for c in "$HOME/.local/bin/sess" /usr/local/bin/sess; do
@@ -317,12 +319,12 @@ if [ "$use_sess" -eq 1 ] && [ -n "$body" ]; then
     if [ -n "$sess_bin" ]; then
         exec "$sess_bin" run "$host" "$ps_code"
     fi
-    echo "wsh: 未找到 sess，回落一次性 ssh" >&2
+    echo "wsh: sess not found; falling back to one-shot ssh" >&2
 fi
 
 if [ "$run_raw" = 1 ]; then
     _raw=$(cmd_flatten "$body")
-    # 中文 Windows 的 cmd 代码页 936 → 外部程序按 GBK 输出；含非 ASCII 时先切 65001
+    # a CJK Windows cmd console uses code page 936 → external programs emit GBK; switch to 65001 when non-ASCII is present
     if needs_utf8 "$_raw"; then _raw="chcp 65001>nul & $_raw"; fi
     exec ssh -T "$host" "$_raw"
 fi

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""mcpctl — 动态开关 Claude Code 用户级 MCP。
+"""mcpctl — toggle user-level MCP servers for Claude Code.
 
-active  = ~/.claude.json 的 mcpServers（下次启动 claude 才生效）
-parked  = ~/.claude/mcp-parked.json（不启动进程、不进上下文）
+active  = mcpServers in ~/.claude.json (applies on the next claude start)
+parked  = ~/.claude/mcp-parked.json (no process, no context cost)
 
-  mcpctl list            # 看 active / parked
-  mcpctl off NAME...     # 停用（挪到 parked）
-  mcpctl on  NAME...     # 启用（挪回 active）
-  mcpctl status NAME     # 看某个在哪
+  mcpctl list            # show active / parked
+  mcpctl off NAME...     # disable (move to parked)
+  mcpctl on  NAME...     # enable (move back to active)
+  mcpctl status NAME     # show where a server lives
 """
 import json, os, sys, tempfile
 
@@ -52,7 +52,7 @@ def cmd_off(cfg, park, names):
             park[n] = cfg["mcpServers"].pop(n)
             print(f"off  {n}")
         else:
-            print(f"skip {n}（不在 active）")
+            print(f"skip {n} (not active)")
     save(CFG, cfg)
     save(PARK, park)
 
@@ -63,7 +63,7 @@ def cmd_on(cfg, park, names):
             cfg["mcpServers"][n] = park.pop(n)
             print(f"on   {n}")
         else:
-            print(f"skip {n}（不在 parked）")
+            print(f"skip {n} (not parked)")
     save(CFG, cfg)
     save(PARK, park)
 
@@ -79,17 +79,17 @@ def main():
         cmd_list(cfg, park)
     elif op == "off":
         if not names:
-            return print("要停用哪些？") or 1
+            return print("which ones to disable?") or 1
         cmd_off(cfg, park, names)
-        print("\n改的是 ~/.claude.json，**下个 claude 会话才生效**")
+        print("\nWrote ~/.claude.json — **takes effect in the next claude session**")
     elif op == "on":
         if not names:
-            return print("要启用哪些？") or 1
+            return print("which ones to enable?") or 1
         cmd_on(cfg, park, names)
-        print("\n改的是 ~/.claude.json，**下个 claude 会话才生效**")
+        print("\nWrote ~/.claude.json — **takes effect in the next claude session**")
     elif op == "status":
         for n in names:
-            where = "active" if n in cfg["mcpServers"] else "parked" if n in park else "不存在"
+            where = "active" if n in cfg["mcpServers"] else "parked" if n in park else "not found"
             print(f"{n}: {where}")
     else:
         print(__doc__)
