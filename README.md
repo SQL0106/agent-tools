@@ -24,7 +24,7 @@ Everything is a single-file CLI (POSIX sh / bash / Python 3 standard library) wi
 | `dsh-pair` | Pair with DeepSeek Harness WebUI: start/restart `dsh-web`, warn on missing relay listeners, print verified tokenized links | [docs/dsh-pair.md](docs/dsh-pair.md) |
 | `net-verify` | Local network configuration self-check (TUN/mihomo selector/DNS/mirror HTTP); `--quiet` works with a timer | [docs/net-verify.md](docs/net-verify.md) |
 
-`oc-update` is the single updater for opencode on every host, including the npm-global layout on Fedora. Do not keep a separate `sudo npm update` in an `upgrade` shell alias: it mutates the npm-global package independently of `oc-update`, so `hold` has no effect on that path (`oc-update` also derives the npm `--prefix` correctly from the global package directory).
+`oc-update` is the single updater for opencode on every host, including the npm-global layout on Fedora. Do not keep a separate `sudo npm update` in an `upgrade` shell alias: it mutates the npm-global package independently of `oc-update`, so `hold` has no effect on that path (`oc-update` also derives the npm `--prefix` correctly from the global package directory). The active binary is resolved from `PATH` (first executable whose version can be read, ignoring shell aliases and nonexistent/non-executable `~/.opencode/bin/opencode` leftovers); `OC_BIN` overrides only when it points to an executable file.
 
 `androidctl` / `apkcap` / `capdb` live in separate repositories and are not part of this one. Third-party tools (pnpm/uv/nmap etc.) are not vendored either.
 

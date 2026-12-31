@@ -111,6 +111,7 @@ fake_opencode() {
 
 new_case() {
     CASE="$ROOT/case-$1"
+    CASE_HOME="$CASE/home"
     WORK="$CASE/work"
     BIN="$CASE/opencode"
     CALL_LOG="$CASE/calls.log"
@@ -121,7 +122,10 @@ new_case() {
     NPM_OVERRIDE="$CASE/no-npm-global"
     NPM_PREFIX=""
     NPM_GLOBAL_DIR=""
-    mkdir -p "$CASE/bin" "$WORK"
+    TEST_PATH_EXTRA=""
+    TEST_PATH_ONLY=""
+    NO_OC_BIN=""
+    mkdir -p "$CASE/bin" "$CASE_HOME" "$WORK"
     ln -s "$BIN" "$CASE/bin/opencode"
     : > "$CALL_LOG"
     : > "$CURL_LOG"
@@ -148,16 +152,27 @@ new_npm_case() {
 }
 
 run_oc() {
-    env -u SUDO_PASS -u OC_NPM_PREFIX \
-        HOME="$TESTHOME" OC_UPDATE_WORK="$WORK" OC_BIN="$BIN" \
-        OC_NPM_GLOBAL_DIR="${NPM_OVERRIDE:-$ROOT/no-npm-global}" \
-        PATH="$CASE/bin:$STUB:$ORIG_PATH" \
-        CURL_LOG="$CURL_LOG" NPM_LOG="$NPM_LOG" PATCH_LOG="$PATCH_LOG" SUDO_LOG="$SUDO_LOG" \
-        NPM_CALL_LOG="$CALL_LOG" \
-        STUB_LATEST="${STUB_LATEST:-}" STUB_CURL_FAIL="${STUB_CURL_FAIL:-0}" STUB_TGZ="${STUB_TGZ:-}" \
-        STUB_NPM_INSTALLED_VERSION="${STUB_NPM_INSTALLED_VERSION:-}" \
-        STUB_SUDO_CHMOD_DIR="${STUB_SUDO_CHMOD_DIR:-}" \
-        "$TARGET" "$@"
+    local args=(-u SUDO_PASS -u OC_NPM_PREFIX)
+    if [ -z "${NO_OC_BIN:-}" ]; then
+        args+=("OC_BIN=$BIN")
+    fi
+    local path="$CASE/bin:$STUB:$ORIG_PATH"
+    if [ -n "${TEST_PATH_ONLY:-}" ]; then
+        path="$TEST_PATH_ONLY:$CASE/bin:$STUB:/usr/bin:/bin"
+    elif [ -n "${TEST_PATH_EXTRA:-}" ]; then
+        path="$TEST_PATH_EXTRA:$CASE/bin:$STUB:$ORIG_PATH"
+    fi
+    args+=(
+        "HOME=$CASE_HOME" "OC_UPDATE_WORK=$WORK"
+        "OC_NPM_GLOBAL_DIR=${NPM_OVERRIDE:-$ROOT/no-npm-global}"
+        "PATH=$path"
+        "CURL_LOG=$CURL_LOG" "NPM_LOG=$NPM_LOG" "PATCH_LOG=$PATCH_LOG" "SUDO_LOG=$SUDO_LOG"
+        "NPM_CALL_LOG=$CALL_LOG"
+        "STUB_LATEST=${STUB_LATEST:-}" "STUB_CURL_FAIL=${STUB_CURL_FAIL:-0}" "STUB_TGZ=${STUB_TGZ:-}"
+        "STUB_NPM_INSTALLED_VERSION=${STUB_NPM_INSTALLED_VERSION:-}"
+        "STUB_SUDO_CHMOD_DIR=${STUB_SUDO_CHMOD_DIR:-}"
+    )
+    env "${args[@]}" "$TARGET" "$@"
 }
 
 make_tgz() {
@@ -449,5 +464,87 @@ else
     printf '%s\n' "--- sudo log ---"; cat "$SUDO_LOG"
 fi
 chmod 755 "$NPM_PREFIX" 2>/dev/null || true
+
+# 14. PATH opencode resolves when ~/.opencode/bin/opencode does not exist (no OC_BIN override)
+new_case pathnohome
+mkdir -p "$CASE/pathbin"
+fake_opencode "$CASE/pathbin/opencode" 2.5.1 "$CALL_LOG"
+NO_OC_BIN=1
+TEST_PATH_EXTRA="$CASE/pathbin"
+out=$(run_oc hold 2>&1); rc=$?
+held_content=$(tr -d '[:space:]' < "$WORK/hold" 2>/dev/null || true)
+if [ "$rc" -eq 0 ] && [ "$held_content" = "2.5.1" ] \
+    && grep -q 'Holding opencode 2.5.1' <<<"$out" \
+    && ! grep -q 'Cannot determine' <<<"$out"; then
+    ok "PATH opencode resolves when ~/.opencode/bin/opencode is absent and records hold"
+else
+    bad "PATH hold (absent ~/.opencode) rc=$rc content=$held_content"
+    printf '%s\n' "$out"
+fi
+
+# 15. non-executable ~/.opencode binary and non-executable PATH entry are skipped
+new_case pathnonexec
+mkdir -p "$CASE/pathbin-first" "$CASE/pathbin-second" "$CASE_HOME/.opencode/bin"
+fake_opencode "$CASE/pathbin-first/opencode" 9.9.9 "$CALL_LOG"
+chmod 644 "$CASE/pathbin-first/opencode"
+fake_opencode "$CASE/pathbin-second/opencode" 2.5.1 "$CALL_LOG"
+cat > "$CASE_HOME/.opencode/bin/opencode" <<'EOF'
+#!/usr/bin/env bash
+printf 'opencode v9.9.9\n'
+EOF
+chmod 644 "$CASE_HOME/.opencode/bin/opencode"
+NO_OC_BIN=1
+TEST_PATH_EXTRA="$CASE/pathbin-first:$CASE/pathbin-second"
+out=$(run_oc hold 2>&1); rc=$?
+held_content=$(tr -d '[:space:]' < "$WORK/hold" 2>/dev/null || true)
+if [ "$rc" -eq 0 ] && [ "$held_content" = "2.5.1" ] \
+    && grep -q 'Holding opencode 2.5.1' <<<"$out" \
+    && ! grep -q 'Cannot determine' <<<"$out"; then
+    ok "non-executable ~/.opencode and PATH entries are skipped; hold records PATH version"
+else
+    bad "PATH hold (non-executable entries) rc=$rc content=$held_content"
+    printf '%s\n' "$out"
+fi
+
+# 16. npm global layout resolves via PATH without OC_BIN; hold records version and is enforced
+new_npm_case npmholdpath
+NO_OC_BIN=1
+out=$(run_oc hold 2>&1); rc=$?
+held_content=$(tr -d '[:space:]' < "$WORK/hold" 2>/dev/null || true)
+if [ "$rc" -eq 0 ] && [ "$held_content" = "2.5.1" ] \
+    && grep -q 'Holding opencode 2.5.1' <<<"$out" \
+    && ! grep -q 'Cannot determine' <<<"$out"; then
+    ok "npm layout hold via PATH (no OC_BIN) records active version"
+else
+    bad "npm layout PATH hold rc=$rc content=$held_content"
+    printf '%s\n' "$out"
+fi
+STUB_LATEST=9.9.9
+: > "$CALL_LOG"; : > "$CURL_LOG"; : > "$NPM_LOG"; : > "$PATCH_LOG"
+out=$(run_oc 2>&1); rc=$?
+ver=$("$BIN" --version 2>/dev/null | awk '{print $NF}')
+held_content=$(tr -d '[:space:]' < "$WORK/hold" 2>/dev/null || true)
+if [ "$rc" -eq 0 ] && [ "$ver" = "v2.5.1" ] && [ "$held_content" = "2.5.1" ] \
+    && [ ! -s "$CURL_LOG" ] && [ ! -s "$NPM_LOG" ] \
+    && grep -q 'held at opencode 2.5.1' <<<"$out" \
+    && grep -q '^plugin update$' "$CALL_LOG"; then
+    ok "npm layout hold via PATH enforces hold without curl/npm and keeps version"
+else
+    bad "npm layout PATH held update rc=$rc ver=$ver hold=$held_content"
+    printf '%s\n' "$out"
+fi
+
+# 17. no executable opencode anywhere: error is accurate, no fake active path, no hold written
+new_case noactive
+TEST_PATH_ONLY="$CASE/empty"
+mkdir -p "$TEST_PATH_ONLY"
+out=$(run_oc hold 2>&1); rc=$?
+if [ "$rc" -eq 1 ] && [ ! -e "$WORK/hold" ] \
+    && grep -q 'Cannot determine the active opencode version (no executable opencode found' <<<"$out"; then
+    ok "missing opencode reports no executable found without pretending a path is active"
+else
+    bad "no-active error rc=$rc"
+    printf '%s\n' "$out"
+fi
 
 exit "$fail"

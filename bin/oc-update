@@ -50,7 +50,8 @@ Usage:
   oc-update -h, --help      Show this help
 
 Environment:
-  OC_BIN                    Override the opencode binary install target
+  OC_BIN                    Override the opencode binary (active selection and
+                            install target; ignored unless executable)
   OC_UPDATE_WORK            State and cache directory (default: \$HOME/.agent-oc)
   OC_NPM_GLOBAL_DIR         Override the npm global package dir (default:
                             /usr/local/lib/node_modules/@opencode/cli)
@@ -103,29 +104,65 @@ ver_of() {
 }
 
 # Install target (one script, self-adapting; OC_BIN overrides):
-#   * ~/.opencode/bin/opencode exists, or no opencode on the system -> standalone binary (ARM64)
+#   * ~/.opencode/bin/opencode exists and is executable, or no opencode on the system -> standalone binary (ARM64)
 #   * otherwise the system-wide /usr/local/bin/opencode is the live one -> overwrite it (containers / non-npm-global hosts)
 if [ -n "${OC_BIN:-}" ]; then
     BIN="$OC_BIN"
-elif [ -e "$HOME/.opencode/bin/opencode" ] || [ ! -e /usr/local/bin/opencode ]; then
+elif [ -x "$HOME/.opencode/bin/opencode" ] || [ ! -e /usr/local/bin/opencode ]; then
     BIN="$HOME/.opencode/bin/opencode"
 else
     BIN="/usr/local/bin/opencode"
 fi
 
+is_exec_file() {
+    [ -f "$1" ] && [ -x "$1" ]
+}
+
+# Executable opencode files on PATH in PATH order (manual scan, independent of
+# shell aliases/functions such as fedora's `alias opencode='SHELL=/bin/bash opencode'`).
+path_opencode() {
+    local IFS=: dir p
+    for dir in ${PATH:-/usr/local/bin:/usr/bin:/bin}; do
+        [ -n "$dir" ] || dir="."
+        p="${dir%/}/opencode"
+        [ -f "$p" ] && [ -x "$p" ] && printf '%s\n' "$p"
+    done
+}
+
+# Active opencode: OC_BIN when it is an executable file, otherwise the first
+# executable on PATH whose version can be parsed. If PATH has executables but
+# none reports a valid version, return the first one so the error names it.
+# Only if nothing executable is on PATH fall back to existing install targets
+# (never to a missing/non-executable ~/.opencode/bin/opencode).
 active_bin() {
     local p
-    p="$(type -P opencode 2>/dev/null || true)"
-    if [ -n "$p" ]; then
-        printf '%s\n' "$p"
-    else
-        printf '%s\n' "$BIN"
+    if [ -n "${OC_BIN:-}" ] && is_exec_file "$OC_BIN"; then
+        printf '%s\n' "$OC_BIN"
+        return 0
     fi
+    while IFS= read -r p; do
+        if is_version "$(ver_of "$p" || true)"; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done < <(path_opencode)
+    while IFS= read -r p; do
+        printf '%s\n' "$p"
+        return 0
+    done < <(path_opencode)
+    for p in "$BIN" "$NPM_GLOBAL_DIR/bin/opencode.exe" "$HOME/.opencode/bin/opencode"; do
+        if is_exec_file "$p"; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done
+    return 1
 }
 
 # Real paths of every opencode on PATH (deduplicated by realpath; symlinks to one file count once)
 oc_paths() {
-    type -ap opencode 2>/dev/null | while IFS= read -r p; do readlink -f "$p"; done | awk '!seen[$0]++'
+    local p
+    while IFS= read -r p; do readlink -f "$p"; done < <(path_opencode) | awk '!seen[$0]++'
 }
 
 # Print every opencode install with its version
@@ -166,7 +203,11 @@ write_hold() {
 
 cmd_hold() {
     local active current existing
-    active="$(active_bin)"
+    active="$(active_bin || true)"
+    if [ -z "$active" ]; then
+        warn "Cannot determine the active opencode version (no executable opencode found on PATH or at $BIN); not holding"
+        return 1
+    fi
     current="$(ver_of "$active" || true)"
     if ! is_version "$current"; then
         warn "Cannot determine the active opencode version ($active); not holding"
@@ -221,14 +262,19 @@ esac
 TARGET="linux-$ARCH"
 
 update_main() {
-    local active current held latest meta after installed new url tgz xd cache have_tgz patch
+    local active current held latest meta after after_bin installed new url tgz xd cache have_tgz patch
     local backup tmp old install_ok
     local binary_failed=0 plugin_failed=0
     SUDO=""
 
-    active="$(active_bin)"
-    current="$(ver_of "$active" || true)"
-    log "Active opencode: ${current:-unknown}  ($active)"
+    active="$(active_bin || true)"
+    current=""
+    if [ -n "$active" ]; then
+        current="$(ver_of "$active" || true)"
+        log "Active opencode: ${current:-unknown}  ($active)"
+    else
+        log "Active opencode: unknown  (no executable opencode found on PATH)"
+    fi
     if [ "$(oc_paths | wc -l)" -gt 1 ]; then
         warn "Multiple opencode installs found; the first one on PATH decides the version:"
         list_installs
@@ -240,7 +286,11 @@ update_main() {
     if is_version "$held"; then
         log "Binary update skipped: held at opencode $held"
         if ! is_version "$current"; then
-            warn "Cannot determine the active opencode version ($active); keeping hold at $held"
+            if [ -n "$active" ]; then
+                warn "Cannot determine the active opencode version ($active); keeping hold at $held"
+            else
+                warn "Cannot determine the active opencode version (no executable opencode found on PATH or at $BIN); keeping hold at $held"
+            fi
         elif [ "$current" != "$held" ]; then
             warn "Active opencode version $current differs from held version $held; keeping current version $current and updating hold"
             if write_hold "$current"; then
@@ -393,7 +443,9 @@ update_main() {
     # Skipped while held and when the binary update failed (avoids misleading shadow warnings).
     hash -r 2>/dev/null || true
     if ! is_version "$held" && [ -n "$latest" ] && [ "$binary_failed" = 0 ]; then
-        after="$(ver_of "$(active_bin)" || true)"
+        after_bin="$(active_bin || true)"
+        after=""
+        if [ -n "$after_bin" ]; then after="$(ver_of "$after_bin" || true)"; fi
         if [ "$after" != "$latest" ]; then
             warn "Command still resolves to ${after:-unknown} (expected $latest) — an older copy shadows the newer one on PATH:"
             list_installs
@@ -403,10 +455,13 @@ update_main() {
     fi
 
     log "Updating plugins…"
-    if "$active" plugin update; then
-        :
+    if [ -n "$active" ]; then
+        if ! "$active" plugin update; then
+            warn "opencode plugin update failed"
+            plugin_failed=1
+        fi
     else
-        warn "opencode plugin update failed"
+        warn "opencode plugin update failed (no executable opencode found)"
         plugin_failed=1
     fi
 
@@ -421,7 +476,9 @@ update_main() {
     fi
 
     log "Checking plugin status…"
-    "$active" plugin check || true
+    if [ -n "$active" ]; then
+        "$active" plugin check || true
+    fi
 
     if [ "$binary_failed" = 1 ] || [ "$plugin_failed" = 1 ]; then
         log "Done with errors; restart opencode after fixing the warnings above."
