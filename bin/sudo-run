@@ -6,13 +6,17 @@
 #
 # Hard design constraints:
 #   - success/failure is decided by **exit code only**, never by matching prompt or error text;
-#   - no doc parsing by language tag; exactly two structured password sources:
+#   - no doc parsing by language tag; structured password sources:
+#       0) executable regular file in SUDO_ASKPASS (helper keeps the secret out of this process)
 #       1) environment variable SUDO_PASS (service process env)
 #       2) restricted file at a fixed path: $HOME/.config/opencode/sudo.pass (path not overridable via env)
-#          0600/0400, one line holding only the value (read verbatim; only blank lines after it)
+#          regular file, not a symlink; mode 0600/0400; first line = value verbatim (1..512 chars,
+#          non-empty); only blank/whitespace-only lines after it
+#   - SUDO_PASS is captured and unset before sudo is invoked in every branch;
 #   - the password goes to `sudo -S -p ''` via stdin only, never argv (invisible to ps//proc),
-#     never printed, never logged, never written to a temp file
-#   - with no source, do not guess and do not prompt: run `sudo -n` and let the rc speak
+#     never printed, never logged, never written to a temp file;
+#   - with no source, do not guess and do not prompt: run `sudo -n` and let the rc speak;
+#   - every execution branch uses `exec`, so the wrapper PID becomes sudo/target and rc/signals pass through.
 set -uo pipefail
 
 PROG=${0##*/}
@@ -23,21 +27,42 @@ usage() {
 Usage: $PROG [--check] <command> [args...]
       $PROG --help
 
-Run a privileged command through sudo. Password sources (structured, exactly two):
+Run a privileged command through sudo. Password sources (priority order):
+  0. executable regular file in SUDO_ASKPASS (sudo -A; keeps the secret out of this process)
   1. environment variable SUDO_PASS
   2. file $HOME/.config/opencode/sudo.pass (fixed; cannot be relocated via env)
-     requires: 0600 or 0400, one line holding only the value (read verbatim)
-If neither exists, fall back to sudo -n (only NOPASSWD allowlist entries work).
+     regular file, not a symlink; mode 0600 or 0400; first line is the value verbatim
+     (non-empty, at most 512 characters); later lines may only be blank/whitespace
+If none is available, fall back to sudo -n (only NOPASSWD allowlist entries work).
+SUDO_PASS is unset from the environment before sudo is executed.
 
 The password reaches sudo via stdin; success/failure is judged by exit code alone.
-  --check   diagnostics only (source compliance + one privilege test); runs no command
+With a password source, sudo consumes stdin for the password (command stdin is empty);
+for commands that need caller stdin, use an executable SUDO_ASKPASS helper.
+  --check   diagnostics only (source compliance + one privilege test); takes no command
 EOF
+}
+
+# True only when SUDO_ASKPASS names a regular executable file (a directory is -x too).
+askpass_usable() {
+    [ -n "${SUDO_ASKPASS:-}" ] && [ -f "${SUDO_ASKPASS}" ] && [ -x "${SUDO_ASKPASS}" ]
 }
 
 # Read the first line of a value-only restricted file; any structural violation returns 1 (content not parsed).
 read_pass_file() {
     local f=$1 mode line rest
-    [ -r "$f" ] || { printf '%s: no source: %s is not readable\n' "$PROG" "$f" >&2; return 1; }
+    if [ -L "$f" ]; then
+        printf '%s: no source: %s is a symlink (rejected)\n' "$PROG" "$f" >&2; return 1
+    fi
+    if [ ! -e "$f" ]; then
+        printf '%s: no source: %s does not exist\n' "$PROG" "$f" >&2; return 1
+    fi
+    if [ ! -f "$f" ]; then
+        printf '%s: no source: %s is not a regular file (rejected)\n' "$PROG" "$f" >&2; return 1
+    fi
+    if [ ! -r "$f" ]; then
+        printf '%s: no source: %s is not readable\n' "$PROG" "$f" >&2; return 1
+    fi
     mode=$(stat -c '%a' "$f" 2>/dev/null || echo '')
     case $mode in
         600|400) ;;
@@ -46,7 +71,7 @@ read_pass_file() {
     IFS= read -r line < "$f" || true
     # the first line is used verbatim as the password value (no trimming, parsing or interpretation)
     [ -n "$line" ] || { printf '%s: no source: first line of %s is empty\n' "$PROG" "$f" >&2; return 1; }
-    [ "${#line}" -le 512 ] || { printf '%s: no source: first line of %s is too long\n' "$PROG" "$f" >&2; return 1; }
+    [ "${#line}" -le 512 ] || { printf '%s: no source: first line of %s is too long (max 512 characters)\n' "$PROG" "$f" >&2; return 1; }
     # single line only: any non-blank character after the first line is a violation;
     # empty/whitespace-only lines are tolerated (structural check, content not interpreted)
     rest=$(sed -n '2,$p' "$f" 2>/dev/null)
@@ -67,40 +92,52 @@ read_pass() {
 }
 
 # Execute. Priority: askpass helper (value never enters the context) > structured source > sudo -n.
+# Every branch execs so the wrapper PID is the sudo/target PID; SUDO_PASS is unset before sudo runs.
 run_cmd() {
-    local pass rc
-    if [ -n "${SUDO_ASKPASS:-}" ] && [ -x "${SUDO_ASKPASS}" ]; then
-        sudo -A -- "$@"
-        return $?
+    local pass
+    if askpass_usable; then
+        unset SUDO_PASS
+        exec sudo -A -- "$@"
     fi
     pass=$(read_pass 2>/dev/null) || pass=''
     if [ -n "$pass" ]; then
-        printf '%s\n' "$pass" | sudo -S -p '' -- "$@"
-        rc=$?
-        unset pass
-        return "$rc"
+        unset SUDO_PASS
+        exec sudo -S -p '' -- "$@" < <(printf '%s\n' "$pass")
     fi
-    sudo -n -- "$@"
-    return $?
+    unset SUDO_PASS
+    exec sudo -n -- "$@"
 }
 
-# Structured facts for --check (all from stat/rc, never from message text)
+# Structured facts for --check (all from stat/rc, never from message text; never prints values).
 source_state() {
     if [ -n "${SUDO_PASS:-}" ]; then
-        printf 'SUDO_PASS            : set (env)\n' 
+        printf 'SUDO_PASS            : set (env)\n'
     else
-        printf 'SUDO_PASS            : not set\n' 
+        printf 'SUDO_PASS            : not set\n'
+    fi
+    if [ -z "${SUDO_ASKPASS:-}" ]; then
+        printf 'SUDO_ASKPASS         : not set\n'
+    elif askpass_usable; then
+        printf 'SUDO_ASKPASS         : executable regular file (preferred)\n'
+    else
+        printf 'SUDO_ASKPASS         : set but not an executable regular file (ignored)\n'
     fi
     local f=$DEF_PASS_FILE
-    if [ -r "$f" ]; then
-        printf 'pass file            : %s (exists, mode %s)\n' "$f" "$(stat -c '%a' "$f" 2>/dev/null || echo '?')"
+    if [ -L "$f" ]; then
+        printf 'pass file            : %s (symlink, rejected)\n' "$f"
+    elif [ ! -e "$f" ]; then
+        printf 'pass file            : %s (does not exist)\n' "$f"
+    elif [ ! -f "$f" ]; then
+        printf 'pass file            : %s (not a regular file, rejected)\n' "$f"
+    elif [ ! -r "$f" ]; then
+        printf 'pass file            : %s (exists, not readable, mode %s)\n' "$f" "$(stat -c '%a' "$f" 2>/dev/null || echo '?')"
     else
-        printf 'pass file            : %s (missing)\n' "$f"
+        printf 'pass file            : %s (exists, mode %s)\n' "$f" "$(stat -c '%a' "$f" 2>/dev/null || echo '?')"
     fi
     if read_pass >/dev/null; then
-        printf 'pass source          : usable (value not printed to stdout)\n' 
+        printf 'pass source          : usable (value not printed to stdout)\n'
     else
-        printf 'pass source          : unavailable (reason on stderr above)\n' 
+        printf 'pass source          : unavailable (reason on stderr above)\n'
     fi
 }
 
@@ -116,6 +153,11 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$check_mode" -eq 1 ]; then
+    if [ $# -gt 0 ]; then
+        printf '%s: --check takes no command\n' "$PROG" >&2
+        usage
+        exit 2
+    fi
     source_state
     if uid=$(run_cmd id -u 2>/dev/null); then
         printf 'privilege test       : ok (uid=%s)\n' "$uid"

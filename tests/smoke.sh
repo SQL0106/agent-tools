@@ -80,6 +80,15 @@ else
     printf '%s\n' "$out"
 fi
 
+# sudo-run regression (fake HOME + stub sudo only; no real password file)
+out=$("$SRC/tests/sudo-run.sh" 2>&1); rc=$?
+if [ "$rc" -eq 0 ]; then
+    ok "sudo-run regression (env/askpass/file/exec/check)"
+else
+    bad "sudo-run regression rc=$rc"
+    printf '%s\n' "$out"
+fi
+
 # dsh-update regression (PATH stubs only; no network or real installs)
 out=$("$SRC/tests/dsh-update.sh" 2>&1); rc=$?
 if [ "$rc" -eq 0 ]; then
