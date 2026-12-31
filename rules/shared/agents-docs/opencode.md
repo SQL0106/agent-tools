@@ -15,12 +15,12 @@
 
 把「子代理 `state=error` 后主会话不得先 shell/read」从文字规则变成机械拦截。
 
-- **位置**：`~/.config/opencode/plugins/subagent-guard/`；`index.js` 挂 hook，`guard.js` 纯逻辑无副作用，`selftest.js` 假事件单测（`node selftest.js`，20 条），`integration.js` 假事件集成探针。
+- **位置**：`~/.config/opencode/plugins/subagent-guard/`；`index.js` 挂 hook，`guard.js` 纯逻辑无副作用，`selftest.js` 假事件单测（`node selftest.js`），`integration.js` 假事件集成探针。
 - **加载**：`opencode.json` 的 `plugins` 用对象形式 `{ "package": "<绝对路径>", "options": {...} }`；可选 `enabled`、`debug`、`states`、`allow`、`exemptPatterns`、`timeoutMs`。
-- **默认值**：`states` 只有 `["error"]`（`cancelled` 默认不 arm，避免用户主动取消被误锁；需要时显式配 `["error","cancelled"]`）；`allow` 为 `["subagent","question"]`；15 分钟超时。
-- **触发**：订阅 `session.synthetic` 与 `session.inbox.enqueued/delivered`；只认 `metadata.source="subagent"` 且 `state` 在 `states` 内的 `<background-result kind="subagent" ...>`。
+- **默认值**：`states` 只有 `["error"]`；`allow` 为 `["subagent","question"]`；15 分钟超时。**`cancelled` 被硬性忽略**（即使配置写了 `["error","cancelled"]` 也不 arm，并在收到 cancelled 时解除已有拦截，用户取消不阻碍主代理干活）。
+- **触发**：订阅 `session.synthetic` 与 `session.inbox.enqueued/delivered`；只认 `metadata.source="subagent"` 且 `state` 在 `states` 内的 `<background-result kind="subagent" ...>`（`cancelled` 除外）。
 - **动作**：`ctx.tool.hook("execute.before")` 对同 session 的非 `allow` 工具**抛错阻止**（错误消息直接进模型上下文）；`ctx.session.hook("context")` 同时注入 `<subagent-guard>` 系统提示。
-- **解除**：①调用 `subagent`（调用即解除，子代理内部工具不受影响）；②超时；③kill switch；④**用户显式豁免短语**：`不用派子代理` / `你自己做` / `关掉守卫` / `解除守卫` / `guard off`（`options.exemptPatterns` 可改）。**普通用户消息（包括「继续」）不解除**——这正是要防的场景；合成消息不触发 `prompt` hook，也不会自解除。
+- **解除**：①**成功的子代理结果**（`completed`/`idle`/有输出；仅仅再次调用 `subagent` 不解除）；②`cancelled`（用户取消，解除已有拦截，且永不 arm）；③超时；④kill switch；⑤**用户显式豁免短语**：`不用派子代理` / `你自己做` / `关掉守卫` / `解除守卫` / `guard off`（`options.exemptPatterns` 可改）。**普通用户消息（包括「继续」）不解除**——这正是要防的场景；合成消息不触发 `prompt` hook，也不会自解除。
 - **开关**：`opencode.json` 里 `options.enabled=false`（保存即 reload）；或 `touch ~/.config/opencode/subagent-guard.disabled`；或服务进程环境变量 `OPENCODE_SUBAGENT_GUARD=off`。
 - **日志**：`~/.local/share/opencode/log/subagent-guard.log`；`arm`/`prompt-keep-armed`/`block`/`disarm` 必记，`debug:true` 额外记每次 `execute.before`。
 - **限界**：只拦**模型工具调用**，TUI 直连的 shell 与人为操作不走此 hook；插件在失败消息之后才加载的旧事件不补 arm；`insufficient balance`/`余额不足`/`invalid api key`/`unauthorized` **同样 arm**（余额/auth 不豁免，与 `AGENTS.md` 第 6 条一致：同账号且主代理仍能回话＝瞬时错误，重派/续跑子代理；只有跨 provider 或用户确认额度耗尽才停手报用户）。armed 期间模型只能用 text/`question`/`subagent`；要亲自做需发豁免短语或 kill switch。

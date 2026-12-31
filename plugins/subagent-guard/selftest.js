@@ -219,11 +219,34 @@ test("cancelled does NOT arm by default", () => {
   assert.equal(guard.checkTool({ tool: "shell", sessionID: SESSION }).action, "allow")
 })
 
-test("cancelled arms only when explicitly configured", () => {
-  const { guard } = make({ states: ["error", "cancelled"] })
-  assert.equal(guard.onSynthetic(synthetic("cancelled", "Subagent cancelled")), true)
+test("states containing cancelled never arm: cancelled ignored, error arms, completed disarms", () => {
+  const { guard, events } = make({ states: ["error", "cancelled"] })
+  assert.equal(guard.onSynthetic(synthetic("cancelled", "Subagent cancelled")), false)
+  assert.equal(guard.armedCount(), 0)
+  assert.equal(guard.checkTool({ tool: "shell", sessionID: SESSION }).action, "allow")
+  assert.equal(guard.checkTool({ tool: "read", sessionID: SESSION }).action, "allow")
+  assert.equal(guard.systemFor(SESSION), "")
+  assert.ok(!events.some(([e]) => e === "arm"), "cancelled must never log arm")
+
+  assert.equal(guard.onSynthetic(synthetic("error", "rate limit")), true)
   assert.equal(guard.armedCount(), 1)
-  assert.match(guard.checkTool({ tool: "shell", sessionID: SESSION }).message, /state=cancelled/)
+  assert.equal(guard.checkTool({ tool: "shell", sessionID: SESSION }).action, "block")
+
+  assert.equal(guard.onSynthetic(synthetic("completed", "all good")), true)
+  assert.equal(guard.armedCount(), 0)
+  assert.equal(guard.checkTool({ tool: "shell", sessionID: SESSION }).action, "allow")
+})
+
+test("cancelled releases an armed guard so the main session is not blocked", () => {
+  const { guard, events } = make({ states: ["error", "cancelled"] })
+  assert.equal(guard.onSynthetic(synthetic("error", "boom")), true)
+  assert.equal(guard.checkTool({ tool: "shell", sessionID: SESSION }).action, "block")
+
+  assert.equal(guard.onSynthetic(synthetic("cancelled", "Subagent cancelled")), true)
+  assert.equal(guard.armedCount(), 0)
+  assert.equal(guard.checkTool({ tool: "shell", sessionID: SESSION }).action, "allow")
+  assert.equal(guard.systemFor(SESSION), "")
+  assert.ok(events.some(([e, d]) => e === "disarm" && d.state === "error" && /cancelled/.test(d.reason)))
 })
 
 test("balance/auth failures also arm (same-account retry, switch only for cross-provider)", () => {

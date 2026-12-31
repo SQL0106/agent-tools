@@ -3,6 +3,10 @@
 // selftest.js drives it with fake events.
 
 const DEFAULT_STATES = ["error"];
+// A subagent cancelled by the user must never arm the guard or block the main
+// session, even if a config lists it. It is dropped when states are normalized
+// and handled defensively again in onSynthetic.
+const IGNORED_STATES = new Set(["cancelled"]);
 const DEFAULT_ALLOW = ["subagent", "question"];
 const DEFAULT_TIMEOUT_MS = 15 * 60 * 1000;
 
@@ -76,7 +80,10 @@ export function summarizeFailureReason(data, text, metadata) {
 }
 
 export function createGuard(options = {}) {
-  const states = Array.isArray(options.states) ? options.states : DEFAULT_STATES;
+  const configuredStates = Array.isArray(options.states) ? options.states : DEFAULT_STATES;
+  const states = configuredStates
+    .map((state) => String(state).trim().toLowerCase())
+    .filter((state) => state && !IGNORED_STATES.has(state));
   const allow = Array.isArray(options.allow) ? options.allow : DEFAULT_ALLOW;
   const timeoutMs =
     typeof options.timeoutMs === "number" && options.timeoutMs > 0
@@ -142,6 +149,15 @@ export function createGuard(options = {}) {
     const sessionID = typeof data.sessionID === "string" ? data.sessionID : "";
     if (!sessionID) return false;
 
+    // User cancellation never arms and never leaves a session blocked: if an
+    // earlier failure armed this session, cancellation releases it.
+    if (IGNORED_STATES.has(state)) {
+      const existing = entryFor(sessionID);
+      if (!existing) return false;
+      forget(sessionID, `subagent cancelled by user: state=${state}`);
+      return true;
+    }
+
     if (states.includes(state)) {
       if (skipArmPatterns.some((pattern) => pattern.test(text))) {
         log("arm-skip", {
@@ -172,9 +188,9 @@ export function createGuard(options = {}) {
       return true;
     }
 
-    // Success is the only subagent outcome that releases the guard. Other
-    // non-failure states (running, cancelled when not configured as a
-    // failure) leave any armed entry untouched.
+    // Success is the only subagent outcome that releases an armed guard in the
+    // normal flow (cancellation is handled above). Other non-failure states
+    // (e.g. running) leave any armed entry untouched.
     if (SUCCESS_STATES.has(state)) {
       const existing = entryFor(sessionID);
       if (!existing) return false;
@@ -185,7 +201,8 @@ export function createGuard(options = {}) {
     // The task treats a non-error result "with output" as a success even when
     // the harness omits the state attribute. Without this fallback such a
     // result would leave the guard locked until the 15-minute timeout. An
-    // explicit non-success state (running/cancelled) never reaches here.
+    // explicit non-success state (running; cancelled returned earlier) never
+    // reaches here.
     if (!state && extractBody(text)) {
       const existing = entryFor(sessionID);
       if (!existing) return false;
@@ -256,13 +273,13 @@ export function createGuard(options = {}) {
   // a cross-provider setup, a daily limit, or a user-confirmed exhausted quota.
   const CORRECT_NEXT_STEP =
     "Next step by cause: same provider+account and the parent still answers = transient, so retry the SAME session/model in place; " +
-    "switch provider/model only for a cross-provider setup, a daily limit, or a user-confirmed empty quota. Never lower parallelism or take over. " +
-    "429: back off and reduce NEW dispatches only; never kill a running subagent — ask it for a handoff, then start a new subagent. " +
-    "Misread instruction: fix the prompt. Tool/env error: change method. " +
+    "switch provider/model only for a cross-provider setup, a daily limit, or user-confirmed empty quota. Never lower parallelism or take over. " +
+    "429: back off, reduce NEW dispatches only; never kill a running subagent — ask for a handoff, start a new one. " +
+    "Misread: fix the prompt; tool/env error: change method. " +
     "New package: new subagent without a sessionID; a sessionID only continues the same package.";
 
   const RELEASE_CONDITION =
-    "Unlock only on one successful subagent result (completed/idle/output); another failure increments; ordinary messages incl. \"continue\" don't unlock.";
+    "Unlock only on a successful result (completed/idle/output), cancellation (cancelled), or explicit exemption; failures increment; ordinary messages incl. \"continue\" don't unlock.";
 
   const EXEMPTION_HINT =
     "Exemption: \"guard off\"/exemptPatterns, or OPENCODE_SUBAGENT_GUARD=off / subagent-guard.disabled.";

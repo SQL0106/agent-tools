@@ -49,7 +49,8 @@ export default Plugin.define({
     // Arm from the harness' own background-result message. Subagent results are
     // delivered as session.synthetic events carrying
     // {source:"subagent", state:"error"|"cancelled"|"completed", childID}, and
-    // are also visible as synthetic inbox items.
+    // are also visible as synthetic inbox items. Cancelled never arms the guard
+    // (see guard.js IGNORED_STATES).
     const controller = new AbortController()
     const seenTypes = new Set()
     void (async () => {
