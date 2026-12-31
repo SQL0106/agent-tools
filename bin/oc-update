@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# oc-update.sh — one-shot update of the opencode binary plus all plugins (portable: aarch64 / x86_64)
+# oc-update — one-shot update of the opencode binary plus all plugins (portable: aarch64 / x86_64)
 #
 # The binary comes from opencode v2's npm channel (the built-in `opencode upgrade` often times out behind proxies):
 #   metadata: https://opencode.ai/update/api/latest/cli/npm -> {"version":"2.1.1","metadata":{"package":"@opencode/cli"}}
@@ -8,30 +8,94 @@
 #   archive : package/bin/opencode -> installed to ~/.opencode/bin/opencode
 #
 # Two install layouts are detected automatically:
-#   * npm install (x86_64: /usr/local/bin/opencode -> ../lib/node_modules/@opencode/cli/bin/opencode.exe) -> --omit=optional into /usr/local/lib (no `-g`, see below)
+#   * npm install (x86_64: /usr/local/bin/opencode -> ../lib/node_modules/@opencode/cli/bin/opencode.exe)
+#     -> --omit=optional into /usr/local/lib (no `-g`, see below)
 #   * standalone binary (ARM64: /usr/local/bin/opencode symlinks to ~/.opencode/bin) -> atomic tgz swap
-# After upgrading it re-reads the real version behind `command -v opencode`; older duplicate installs still on PATH are reported
-# (seen on x86_64: ~/.opencode/bin/opencode 2.0.32 came first on PATH, npm had 2.1.1 but the command still ran the old binary).
+# After upgrading it re-reads the real version behind `command -v opencode`; older duplicate installs still on PATH
+# are reported (seen on x86_64: ~/.opencode/bin/opencode 2.0.32 came first on PATH, npm had 2.1.1 but the command
+# still ran the old binary).
 #
 # npm installs take only the "preferred" platform variant (2026-12-05):
 #   @opencode/cli lists every platform/variant in optionalDependencies (linux-x64 alone has glibc/musl x
 #   baseline/normal = 4), so a default install pulls ~1.1G while only one is used.
-#   ⚠️ --omit=optional on `npm i -g` has **no effect** (npm 10 still installs all 4 variants; arborist's
+#   Note: --omit=optional on `npm i -g` has no effect (npm 10 still installs all 4 variants; arborist's
 #   shouldOmit only applies to a project root, and the global tree is not one). So instead of `-g` we use
 #   `npm i --omit=optional --no-save --prefix /usr/local/lib`: same on-disk layout as a global install
 #   ($NPM_GLOBAL_DIR), --omit=optional takes effect, only the binary is installed (~270M), and older
 #   variants are pruned; postinstall.mjs picks the preferred variant by platform/arch + AVX2 + musl,
 #   hard-links it as bin/opencode.exe and falls back to baseline/musl when preferred is unavailable.
 #   The /usr/local/bin/opencode symlink stays valid; the standalone binary branch (aarch64) is unchanged.
+#
+# `oc-update hold` keeps the current active opencode version and skips the binary update (metadata check
+# and download); plugins are still updated. `oc-update unhold` removes the hold and resumes updates.
 set -uo pipefail
-
-case "${1:-}" in
-    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
-esac
 
 META_URL="https://opencode.ai/update/api/latest/cli/npm"
 WORK="${OC_UPDATE_WORK:-$HOME/.agent-oc}"
+HOLD_FILE="$WORK/hold"
 NPM_GLOBAL_DIR="/usr/local/lib/node_modules/@opencode/cli"
+
+log()  { printf '\033[38;5;214m==> %s\033[0m\n' "$*"; }
+warn() { printf '\033[0;31m!!! %s\033[0m\n' "$*" >&2; }
+
+usage() {
+    cat <<EOF
+oc-update — update the opencode binary and plugins
+
+Usage:
+  oc-update                 Update opencode (unless held) and its plugins
+  oc-update hold            Hold the current active opencode version
+  oc-update unhold          Remove the hold and resume updates
+  oc-update -h, --help      Show this help
+
+Environment:
+  OC_BIN                    Override the opencode binary install target
+  OC_UPDATE_WORK            State and cache directory (default: \$HOME/.agent-oc)
+  SUDO_PASS                 sudo password, passed on stdin only (never printed)
+
+State:
+  Hold file: \$WORK/hold (default: ~/.agent-oc/hold)
+
+Behavior:
+  - hold records the current active version. While held, the metadata check and
+    binary update are skipped; plugins are still updated.
+  - If the active version differs from the recorded hold, a warning is printed
+    and the hold is updated to the active version; that version is kept.
+  - hold and unhold are idempotent. unhold on an unheld setup prints a notice and
+    exits 0.
+  - The supermemory timeout patch is read from
+    \$WORK/patch-supermemory-timeout.py, with a fallback to
+    \$HOME/.agent-oc/patch-supermemory-timeout.py when OC_UPDATE_WORK is changed.
+
+Exit status:
+  0  Success (including already up to date, held, hold/unhold, and help)
+  1  Update failure (metadata, download, extraction, backup, install, version
+     verification, or plugin update); plugin check and the timeout patch are
+     best-effort and do not affect the exit status
+  2  Invalid arguments
+EOF
+}
+
+is_version() {
+    case "${1:-}" in
+        [0-9]*)
+            case "$1" in
+                *[!0-9A-Za-z._+-]*) return 1 ;;
+            esac
+            return 0
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+ver_of() {
+    local out v
+    out="$("$1" --version 2>/dev/null)" || return 0
+    v="$(printf '%s\n' "$out" | awk 'NF { print $NF; exit }')"
+    v="${v#v}"
+    is_version "$v" || return 1
+    printf '%s\n' "$v"
+}
 
 # Install target (one script, self-adapting; OC_BIN overrides):
 #   * ~/.opencode/bin/opencode exists, or no opencode on the system -> standalone binary (ARM64)
@@ -43,14 +107,16 @@ elif [ -e "$HOME/.opencode/bin/opencode" ] || [ ! -e /usr/local/bin/opencode ]; 
 else
     BIN="/usr/local/bin/opencode"
 fi
-SUDO=""
-if [ "$BIN" = "/usr/local/bin/opencode" ] || [ ! -w "$(dirname "$BIN")" ]; then
-    SUDO="sudo"
-fi
 
-log()  { printf '\033[38;5;214m==> %s\033[0m\n' "$*"; }
-warn() { printf '\033[0;31m!!! %s\033[0m\n' "$*" >&2; }
-ver_of() { "$1" --version 2>/dev/null | awk '{print $NF}' | sed 's/^v//'; }
+active_bin() {
+    local p
+    p="$(type -P opencode 2>/dev/null || true)"
+    if [ -n "$p" ]; then
+        printf '%s\n' "$p"
+    else
+        printf '%s\n' "$BIN"
+    fi
+}
 
 # Real paths of every opencode on PATH (deduplicated by realpath; symlinks to one file count once)
 oc_paths() {
@@ -62,9 +128,84 @@ list_installs() {
     local p v
     while IFS= read -r p; do
         [ -x "$p" ] || continue
-        v="$(ver_of "$p")"
+        v="$(ver_of "$p" || true)"
         printf '      %-58s %s\n' "$p" "${v:-unknown}" >&2
     done < <(oc_paths)
+}
+
+read_hold() {
+    local h
+    [ -e "$HOLD_FILE" ] || return 1
+    h="$(awk 'NF { print $1; exit }' "$HOLD_FILE" 2>/dev/null || true)"
+    if ! is_version "$h"; then
+        warn "Hold file $HOLD_FILE is empty or invalid; ignoring it (not held)"
+        return 1
+    fi
+    printf '%s\n' "$h"
+}
+
+write_hold() {
+    local ver="$1" tmp
+    if ! mkdir -p "$WORK" 2>/dev/null; then
+        warn "Cannot create state directory: $WORK"
+        return 1
+    fi
+    tmp="$WORK/.hold.tmp.$$"
+    if printf '%s\n' "$ver" > "$tmp" 2>/dev/null && mv -f "$tmp" "$HOLD_FILE" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$tmp" 2>/dev/null || true
+    warn "Cannot write hold file: $HOLD_FILE"
+    return 1
+}
+
+cmd_hold() {
+    local active current existing
+    active="$(active_bin)"
+    current="$(ver_of "$active" || true)"
+    if ! is_version "$current"; then
+        warn "Cannot determine the active opencode version ($active); not holding"
+        return 1
+    fi
+    existing="$(read_hold || true)"
+    if [ "$existing" = "$current" ]; then
+        log "Already holding opencode $current (hold file: $HOLD_FILE)"
+        return 0
+    fi
+    write_hold "$current" || return 1
+    log "Holding opencode $current (hold file: $HOLD_FILE)"
+    log "Binary updates are skipped while held; plugins are still updated"
+    return 0
+}
+
+cmd_unhold() {
+    if [ ! -e "$HOLD_FILE" ]; then
+        log "Not held (no hold file at $HOLD_FILE)"
+        return 0
+    fi
+    if rm -f "$HOLD_FILE" 2>/dev/null; then
+        log "Released hold (removed $HOLD_FILE); binary updates resumed"
+        return 0
+    fi
+    warn "Cannot remove hold file: $HOLD_FILE"
+    return 1
+}
+
+SUDO=""
+run_root() {
+    if [ -n "$SUDO" ]; then
+        if ! command -v sudo >/dev/null 2>&1; then
+            warn "sudo is required to write the install target but is not available"
+            return 1
+        fi
+        if [ -n "${SUDO_PASS:-}" ]; then
+            printf '%s\n' "$SUDO_PASS" | sudo -S -p '' "$@"
+        else
+            sudo "$@"
+        fi
+    else
+        "$@"
+    fi
 }
 
 case "$(uname -m)" in
@@ -74,113 +215,223 @@ case "$(uname -m)" in
 esac
 TARGET="linux-$ARCH"
 
-ACTIVE="$(command -v opencode 2>/dev/null || echo "$BIN")"
-current="$(ver_of "$ACTIVE")"
-log "Active opencode: ${current:-unknown}  ($ACTIVE)"
-if [ "$(oc_paths | wc -l)" -gt 1 ]; then
-    warn "Multiple opencode installs found; the first one on PATH decides the version:"
-    list_installs
-fi
+update_main() {
+    local active current held latest meta after installed new url tgz xd cache have_tgz patch
+    local backup tmp old install_ok
+    local binary_failed=0 plugin_failed=0
+    SUDO=""
 
-log "Checking the latest version…"
-meta="$(curl -fsSL --retry 3 --connect-timeout 15 "$META_URL" 2>/dev/null || true)"
-latest="$(printf '%s' "$meta" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')"
-
-if [ -z "$latest" ]; then
-    warn "Cannot fetch the latest version (network issue); skipping the binary update"
-elif [ "$latest" = "$current" ]; then
-    log "Binary already up to date ($current)"
-elif [ -d "$NPM_GLOBAL_DIR" ] && command -v npm >/dev/null 2>&1; then
-    # Install into /usr/local/lib via a non-global --prefix: same layout as a global install, but
-    # npm 10's `npm i -g` ignores --omit=optional and pulls all 4 linux-x64 variants (~1.1G).
-    # --no-save keeps /usr/local/lib free of package.json, matching a global install.
-    log "npm install mode (--omit=optional, only the preferred platform variant) -> @opencode/cli@$latest"
-    if [ -n "${SUDO_PASS:-}" ]; then
-        printf '%s\n' "$SUDO_PASS" | sudo -S -p '' npm i --omit=optional --no-save --prefix "$(dirname "$NPM_GLOBAL_DIR")" "@opencode/cli@$latest" || warn "npm install failed"
-    else
-        sudo npm i --omit=optional --no-save --prefix "$(dirname "$NPM_GLOBAL_DIR")" "@opencode/cli@$latest" || warn "npm install failed"
+    active="$(active_bin)"
+    current="$(ver_of "$active" || true)"
+    log "Active opencode: ${current:-unknown}  ($active)"
+    if [ "$(oc_paths | wc -l)" -gt 1 ]; then
+        warn "Multiple opencode installs found; the first one on PATH decides the version:"
+        list_installs
     fi
-    hash -r 2>/dev/null || true
-    log "Binary -> $(ver_of "$NPM_GLOBAL_DIR/bin/opencode.exe")  (restart opencode to apply)"
-else
-    log "Latest: $latest   standalone binary mode ($TARGET)"
-    if [ -L "$BIN" ]; then
-        warn "$BIN is a symlink (to $(readlink -f "$BIN")); not overwriting it, updating plugins only"
-    else
-        # Cache policy (2026-10-23 user requirement): downloads stay in $WORK/cache and are removed
-        # only after "install complete and version verified" -> resume or reuse after power loss/network/interrupt instead of re-downloading 200MB.
-        cache="$WORK/cache"
-        mkdir -p "$cache"
-        url="https://registry.npmjs.org/@opencode/cli-$TARGET/-/cli-$TARGET-$latest.tgz"
-        tgz="$cache/cli-$TARGET-$latest.tgz"
-        xd="$cache/x-$latest"
 
-        have_tgz=0
-        if [ -s "$tgz" ] && gzip -t "$tgz" 2>/dev/null; then
-            log "Reusing cached download: $tgz ($(du -h "$tgz" 2>/dev/null | cut -f1))—skipping download"
-            have_tgz=1
-        elif [ -s "$tgz" ]; then
-            warn "Cache incomplete (possible power loss); resuming download"
+    held="$(read_hold || true)"
+    latest=""
+
+    if is_version "$held"; then
+        log "Binary update skipped: held at opencode $held"
+        if ! is_version "$current"; then
+            warn "Cannot determine the active opencode version ($active); keeping hold at $held"
+        elif [ "$current" != "$held" ]; then
+            warn "Active opencode version $current differs from held version $held; keeping current version $current and updating hold"
+            if write_hold "$current"; then
+                held="$current"
+                log "Hold updated to $current"
+            else
+                binary_failed=1
+            fi
         fi
-
-        log "Downloading $url"
-        if [ "$have_tgz" = 1 ] || curl -fL -C - --retry 5 --retry-all-errors --connect-timeout 20 --progress-bar -o "$tgz" "$url"; then
-            rm -rf "$xd"
-            mkdir -p "$xd"
-            if tar -xzf "$tgz" -C "$xd"; then
-                new="$xd/package/bin/opencode"
-                if [ -f "$new" ]; then
-                    # Keep exactly one backup (previous binary): drop older backups so each upgrade does not pile up 200M
-                    find "$WORK" -maxdepth 1 -type f -name 'opencode-backup-*' -delete 2>/dev/null || true
-                    $SUDO cp -f "$BIN" "$WORK/opencode-backup-${current:-old}" 2>/dev/null || true
-                    chmod 755 "$new"
-                    if [ -n "$SUDO" ]; then
-                        $SUDO install -m 755 "$new" "$BIN"
-                    else
-                        mv -f "$new" "$BIN.new"
-                        chmod 755 "$BIN.new"
-                        mv -f "$BIN.new" "$BIN"
-                    fi
-                    installed="$(ver_of "$BIN")"
-                    log "Binary updated -> ${installed:-unknown}  (restart opencode to apply)"
-                    # Clear the cache only after install and version verification
-                    if [ "$installed" = "$latest" ]; then
-                        rm -rf "$cache"
-                        log "Install verified ($latest); download cache cleared"
-                    else
-                        warn "Version mismatch (expected $latest, got ${installed:-unknown}); cache kept at $cache for inspection"
-                    fi
+    else
+        log "Checking the latest version…"
+        meta="$(curl -fsSL --retry 3 --connect-timeout 15 "$META_URL" 2>/dev/null || true)"
+        latest="$(printf '%s' "$meta" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+        if ! is_version "$latest"; then
+            warn "Cannot fetch a valid latest version from $META_URL (network issue); skipping the binary update"
+            latest=""
+            binary_failed=1
+        elif [ "$latest" = "$current" ]; then
+            log "Binary already up to date ($current)"
+        elif [ -d "$NPM_GLOBAL_DIR" ] && command -v npm >/dev/null 2>&1; then
+            # Install into /usr/local/lib via a non-global --prefix: same layout as a global install, but
+            # npm 10's `npm i -g` ignores --omit=optional and pulls all 4 linux-x64 variants (~1.1G).
+            # --no-save keeps /usr/local/lib free of package.json, matching a global install.
+            log "npm install mode (--omit=optional, only the preferred platform variant) -> @opencode/cli@$latest"
+            if [ ! -w "$(dirname "$NPM_GLOBAL_DIR")" ] \
+                || { [ -d "$(dirname "$NPM_GLOBAL_DIR")/node_modules" ] && [ ! -w "$(dirname "$NPM_GLOBAL_DIR")/node_modules" ]; } \
+                || { [ -d "$NPM_GLOBAL_DIR" ] && [ ! -w "$NPM_GLOBAL_DIR" ]; }; then
+                SUDO="sudo"
+            else
+                SUDO=""
+            fi
+            if run_root npm i --omit=optional --no-save --prefix "$(dirname "$NPM_GLOBAL_DIR")" "@opencode/cli@$latest"; then
+                hash -r 2>/dev/null || true
+                installed="$(ver_of "$NPM_GLOBAL_DIR/bin/opencode.exe" || true)"
+                if [ "$installed" = "$latest" ]; then
+                    log "Binary updated -> $installed  (restart opencode to apply)"
                 else
-                    warn "package/bin/opencode not found in archive (cache kept: $tgz)"
+                    warn "npm install completed but version verification failed (expected $latest, got ${installed:-unknown}); binary stays at ${current:-unknown}"
+                    binary_failed=1
                 fi
             else
-                warn "Extraction failed (cache kept: $tgz)"
+                warn "npm install failed (binary stays at ${current:-unknown})"
+                binary_failed=1
             fi
         else
-            warn "Download failed (network/proxy timeout); binary stays at $current; partial file kept at $tgz and resumed next run"
+            log "Latest: $latest   standalone binary mode ($TARGET)"
+            if [ -L "$BIN" ]; then
+                warn "$BIN is a symlink (to $(readlink -f "$BIN")); not overwriting it, updating plugins only"
+                binary_failed=1
+            elif ! mkdir -p "$WORK/cache"; then
+                warn "Cannot create cache directory: $WORK/cache"
+                binary_failed=1
+            else
+                # Cache policy (2026-10-23 user requirement): downloads stay in $WORK/cache and are removed
+                # only after "install complete and version verified" -> resume or reuse after power loss/network/interrupt instead of re-downloading 200MB.
+                cache="$WORK/cache"
+                url="https://registry.npmjs.org/@opencode/cli-$TARGET/-/cli-$TARGET-$latest.tgz"
+                tgz="$cache/cli-$TARGET-$latest.tgz"
+                xd="$cache/x-$latest"
+
+                have_tgz=0
+                if [ -s "$tgz" ] && gzip -t "$tgz" 2>/dev/null; then
+                    log "Reusing cached download: $tgz ($(du -h "$tgz" 2>/dev/null | cut -f1)) — skipping download"
+                    have_tgz=1
+                elif [ -s "$tgz" ]; then
+                    warn "Cache incomplete (possible power loss); resuming download"
+                fi
+
+                log "Downloading $url"
+                if [ "$have_tgz" = 1 ] || curl -fL -C - --retry 5 --retry-all-errors --connect-timeout 20 --progress-bar -o "$tgz" "$url"; then
+                    rm -rf "$xd"
+                    mkdir -p "$xd"
+                    if tar -xzf "$tgz" -C "$xd"; then
+                        new="$xd/package/bin/opencode"
+                        if [ -f "$new" ]; then
+                            if [ ! -w "$(dirname "$BIN")" ]; then
+                                SUDO="sudo"
+                            else
+                                SUDO=""
+                            fi
+                            # Keep exactly one backup (previous binary): create a verified backup first,
+                            # then remove older backups. Naming by version is idempotent across reruns.
+                            backup="$WORK/opencode-backup-${current:-old}"
+                            tmp="$WORK/.opencode-backup-${current:-old}.tmp.$$"
+                            if cp -f "$BIN" "$tmp" 2>/dev/null && [ -s "$tmp" ] && mv -f "$tmp" "$backup" 2>/dev/null; then
+                                log "Backup saved: $backup"
+                                for old in "$WORK"/opencode-backup-*; do
+                                    [ -e "$old" ] || continue
+                                    [ "$old" = "$backup" ] && continue
+                                    if ! rm -f "$old" 2>/dev/null; then
+                                        if [ -n "$SUDO" ] && run_root rm -f "$old" 2>/dev/null; then
+                                            :
+                                        else
+                                            warn "Could not remove old backup: $old (check ownership/permissions)"
+                                        fi
+                                    fi
+                                done
+                                chmod 755 "$new" 2>/dev/null || true
+                                install_ok=0
+                                if [ -n "$SUDO" ]; then
+                                    run_root install -m 755 "$new" "$BIN" && install_ok=1
+                                else
+                                    if mv -f "$new" "$BIN.new" 2>/dev/null && chmod 755 "$BIN.new" && mv -f "$BIN.new" "$BIN" 2>/dev/null; then
+                                        install_ok=1
+                                    else
+                                        rm -f "$BIN.new" 2>/dev/null || true
+                                    fi
+                                fi
+                                if [ "$install_ok" = 1 ]; then
+                                    installed="$(ver_of "$BIN" || true)"
+                                    if [ "$installed" = "$latest" ]; then
+                                        log "Binary updated -> $installed  (restart opencode to apply)"
+                                        # Clear the cache only after install and version verification
+                                        rm -rf "$cache"
+                                        log "Install verified ($latest); download cache cleared"
+                                    else
+                                        warn "Version mismatch (expected $latest, got ${installed:-unknown}); cache kept at $cache for inspection"
+                                        binary_failed=1
+                                    fi
+                                else
+                                    warn "Failed to install $new to $BIN; binary stays at ${current:-unknown}; cache kept at $cache"
+                                    binary_failed=1
+                                fi
+                            else
+                                rm -f "$tmp" 2>/dev/null || true
+                                warn "Failed to back up $BIN to $backup; refusing to replace the binary (cache kept: $tgz)"
+                                binary_failed=1
+                            fi
+                        else
+                            warn "package/bin/opencode not found in archive (cache kept: $tgz)"
+                            binary_failed=1
+                        fi
+                    else
+                        warn "Extraction failed (cache kept: $tgz)"
+                        binary_failed=1
+                    fi
+                else
+                    warn "Download failed (network/proxy timeout); binary stays at ${current:-unknown}; partial file kept at $tgz and resumed next run"
+                    binary_failed=1
+                fi
+            fi
         fi
     fi
+
+    # Post-upgrade check: does the command actually resolve to the latest version?
+    # Skipped while held and when the binary update failed (avoids misleading shadow warnings).
+    hash -r 2>/dev/null || true
+    if ! is_version "$held" && [ -n "$latest" ] && [ "$binary_failed" = 0 ]; then
+        after="$(ver_of "$(active_bin)" || true)"
+        if [ "$after" != "$latest" ]; then
+            warn "Command still resolves to ${after:-unknown} (expected $latest) — an older copy shadows the newer one on PATH:"
+            list_installs
+            warn "Fix: rename the old copy (e.g. mv <old-path> <old-path>.bak) or point a symlink at the new one"
+            binary_failed=1
+        fi
+    fi
+
+    log "Updating plugins…"
+    if "$active" plugin update; then
+        :
+    else
+        warn "opencode plugin update failed"
+        plugin_failed=1
+    fi
+
+    # Plugin updates restore the 3s hard timeout in dist; re-apply the patch idempotently (both v2 bundles)
+    patch="$WORK/patch-supermemory-timeout.py"
+    if [ ! -f "$patch" ] && [ "$WORK" != "$HOME/.agent-oc" ] && [ -f "$HOME/.agent-oc/patch-supermemory-timeout.py" ]; then
+        patch="$HOME/.agent-oc/patch-supermemory-timeout.py"
+    fi
+    if [ -f "$patch" ]; then
+        log "Re-applying the supermemory timeout patch (3s -> 10s)…"
+        python3 "$patch" || warn "supermemory timeout patch failed"
+    fi
+
+    log "Checking plugin status…"
+    "$active" plugin check || true
+
+    if [ "$binary_failed" = 1 ] || [ "$plugin_failed" = 1 ]; then
+        log "Done with errors; restart opencode after fixing the warnings above."
+        return 1
+    fi
+    log "Done. Restart opencode to use the new version."
+    return 0
+}
+
+if [ "$#" -gt 1 ]; then
+    warn "Too many arguments: $*"
+    usage >&2
+    exit 2
 fi
 
-# Post-upgrade check: does the command actually resolve to the latest version?
-hash -r 2>/dev/null || true
-after="$(ver_of "$(command -v opencode 2>/dev/null || echo "$BIN")")"
-if [ -n "$latest" ] && [ "$after" != "$latest" ]; then
-    warn "Command still resolves to ${after:-unknown} (expected $latest) — an older copy shadows the newer one on PATH:"
-    list_installs
-    warn "Fix: rename the old copy (e.g. mv <old-path> <old-path>.bak) or point a symlink at the new one"
-fi
-
-log "Updating plugins…"
-opencode plugin update || warn "opencode plugin update failed"
-
-# Plugin updates restore the 3s hard timeout in dist; re-apply the patch idempotently (both v2 bundles)
-if [ -f "$HOME/.agent-oc/patch-supermemory-timeout.py" ]; then
-    log "Re-applying the supermemory timeout patch (3s -> 10s)…"
-    python3 "$HOME/.agent-oc/patch-supermemory-timeout.py" || warn "supermemory timeout patch failed"
-fi
-
-log "Checking plugin status…"
-opencode plugin check || true
-
-log "Done. Restart opencode to use the new version."
+case "${1:-}" in
+    -h | --help) usage; exit 0 ;;
+    hold) cmd_hold; exit $? ;;
+    unhold) cmd_unhold; exit $? ;;
+    "") update_main; exit $? ;;
+    *) warn "Unknown argument: $1"; usage >&2; exit 2 ;;
+esac

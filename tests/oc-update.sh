@@ -1,0 +1,330 @@
+#!/usr/bin/env bash
+# oc-update regression tests using PATH stubs and temporary state directories only.
+# No real opencode invocations, no network, no modifications to ~/.agent-oc.
+set -u
+
+SRC=$(cd "$(dirname "$0")/.." && pwd)
+TARGET=${OC_UPDATE_BIN:-$SRC/bin/oc-update}
+ROOT=$(mktemp -d "${TMPDIR:-/tmp}/oc-update-test.XXXXXX")
+trap 'rm -rf "$ROOT"' EXIT
+
+ORIG_PATH=$PATH
+STUB="$ROOT/stub"
+TESTHOME="$ROOT/home"
+mkdir -p "$STUB" "$TESTHOME"
+unset SUDO_PASS
+
+fail=0
+ok()  { printf 'ok   %s\n' "$*"; }
+bad() { printf 'FAIL %s\n' "$*"; fail=1; }
+
+cat > "$STUB/curl" <<'STUB'
+#!/usr/bin/env bash
+[ -n "${CURL_LOG:-}" ] && printf '%s\n' "$*" >> "$CURL_LOG"
+out=""; url=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) out="$2"; shift 2 ;;
+        -*) shift ;;
+        *) url="$1"; shift ;;
+    esac
+done
+if [ "${STUB_CURL_FAIL:-0}" = 1 ]; then exit 7; fi
+case "$url" in
+    *update/api/latest*)
+        if [ -n "${STUB_LATEST:-}" ]; then
+            printf '{"version":"%s","metadata":{"package":"@opencode/cli"}}\n' "$STUB_LATEST"
+            exit 0
+        fi
+        exit 7
+        ;;
+    *registry.npmjs.org*)
+        if [ -n "$out" ] && [ -n "${STUB_TGZ:-}" ]; then
+            cp -f "$STUB_TGZ" "$out"
+            exit 0
+        fi
+        exit 7
+        ;;
+esac
+exit 7
+STUB
+
+cat > "$STUB/sudo" <<'STUB'
+#!/usr/bin/env bash
+[ -n "${SUDO_LOG:-}" ] && printf '%s\n' "$*" >> "$SUDO_LOG"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -S) shift ;;
+        -p) shift 2 ;;
+        *) break ;;
+    esac
+done
+exec "$@"
+STUB
+chmod 755 "$STUB/curl" "$STUB/sudo"
+
+fake_opencode() {
+    local path="$1" version="$2" call_log="$3"
+    mkdir -p "$(dirname "$path")"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf 'if [ "${1:-}" = "--version" ]; then\n'
+        printf '  printf "opencode v%s\\n"\n' "$version"
+        printf '  exit 0\n'
+        printf 'fi\n'
+        printf 'printf "%%s\\n" "${*:-}" >> %q\n' "$call_log"
+        printf 'exit 0\n'
+    } > "$path"
+    chmod 755 "$path"
+}
+
+new_case() {
+    CASE="$ROOT/case-$1"
+    WORK="$CASE/work"
+    BIN="$CASE/opencode"
+    CALL_LOG="$CASE/calls.log"
+    CURL_LOG="$CASE/curl.log"
+    PATCH_LOG="$CASE/patch.log"
+    mkdir -p "$CASE/bin" "$WORK"
+    ln -s "$BIN" "$CASE/bin/opencode"
+    : > "$CALL_LOG"
+    : > "$CURL_LOG"
+    cat > "$WORK/patch-supermemory-timeout.py" <<PY
+with open("$PATCH_LOG", "a") as f:
+    f.write("called\n")
+PY
+    STUB_LATEST=""
+    STUB_CURL_FAIL=0
+    STUB_TGZ=""
+    SUDO_LOG="$CASE/sudo.log"
+}
+
+run_oc() {
+    env HOME="$TESTHOME" OC_UPDATE_WORK="$WORK" OC_BIN="$BIN" \
+        PATH="$CASE/bin:$STUB:$ORIG_PATH" \
+        CURL_LOG="$CURL_LOG" PATCH_LOG="$PATCH_LOG" SUDO_LOG="$SUDO_LOG" \
+        STUB_LATEST="${STUB_LATEST:-}" STUB_CURL_FAIL="${STUB_CURL_FAIL:-0}" STUB_TGZ="${STUB_TGZ:-}" \
+        "$TARGET" "$@"
+}
+
+make_tgz() {
+    local version="$1" out="$2" pkgdir log
+    pkgdir="$CASE/pkg-$version"
+    log="$CASE/pkg-calls.log"
+    rm -rf "$pkgdir"
+    mkdir -p "$pkgdir/package/bin"
+    fake_opencode "$pkgdir/package/bin/opencode" "$version" "$log"
+    tar -czf "$out" -C "$pkgdir" package
+}
+
+# 1. help includes usage, hold/unhold, state file, and exit status
+out=$("$TARGET" --help 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '^Usage:' \
+    && printf '%s' "$out" | grep -q 'oc-update hold' \
+    && printf '%s' "$out" | grep -q 'oc-update unhold' \
+    && printf '%s' "$out" | grep -q '~/.agent-oc/hold' \
+    && printf '%s' "$out" | grep -q '^Exit status:'; then
+    ok "help lists usage, hold/unhold, state file, and exit status"
+else
+    bad "help output incomplete (rc=$rc)"
+fi
+
+# 2. unknown / excess arguments fail with usage and rc 2
+out=$("$TARGET" bogus 2>&1); rc=$?
+if [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q 'Unknown argument: bogus' \
+    && printf '%s' "$out" | grep -q '^Usage:'; then
+    ok "unknown argument rejected with usage and rc 2"
+else
+    bad "unknown argument handling rc=$rc"
+fi
+out=$("$TARGET" hold extra 2>&1); rc=$?
+if [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q 'Too many arguments'; then
+    ok "extra arguments rejected with rc 2"
+else
+    bad "extra argument handling rc=$rc"
+fi
+
+# 3. default path when already up to date still runs plugin update/check and patch
+new_case uptodate
+fake_opencode "$BIN" 2.5.1 "$CALL_LOG"
+STUB_LATEST=2.5.1
+out=$(run_oc 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'Binary already up to date (2.5.1)' \
+    && grep -q 'update/api/latest' "$CURL_LOG" \
+    && ! grep -q 'registry.npmjs.org' "$CURL_LOG" \
+    && grep -q '^plugin update$' "$CALL_LOG" && grep -q '^plugin check$' "$CALL_LOG" \
+    && [ -s "$PATCH_LOG" ] && [ -z "$(ls "$WORK"/opencode-backup-* 2>/dev/null)" ]; then
+    ok "default up-to-date path runs plugins and timeout patch"
+else
+    bad "default up-to-date path rc=$rc"
+fi
+
+# 4. standalone update: installs new binary, backs up old one, prunes older backup, clears cache
+new_case update
+fake_opencode "$BIN" 2.4.0 "$CALL_LOG"
+cp "$BIN" "$CASE/old-copy"
+STUB_LATEST=2.5.1
+make_tgz 2.5.1 "$CASE/cli.tgz"
+STUB_TGZ="$CASE/cli.tgz"
+printf 'older\n' > "$WORK/opencode-backup-1.0.0"
+out=$(run_oc 2>&1); rc=$?
+new_ver=$("$BIN" --version 2>/dev/null | awk '{print $NF}')
+if [ "$rc" -eq 0 ] && [ "$new_ver" = "v2.5.1" ] \
+    && grep -q 'Install verified (2.5.1)' <<<"$out" \
+    && [ -f "$WORK/opencode-backup-2.4.0" ] && cmp -s "$WORK/opencode-backup-2.4.0" "$CASE/old-copy" \
+    && [ ! -e "$WORK/opencode-backup-1.0.0" ] && [ ! -e "$WORK/cache" ] \
+    && grep -q '^plugin update$' "$CASE/pkg-calls.log" && grep -q '^plugin check$' "$CASE/pkg-calls.log" \
+    && [ ! -e "$SUDO_LOG" ]; then
+    ok "standalone update installs, backs up, prunes old backup, clears cache"
+else
+    bad "standalone update rc=$rc new=$new_ver"
+    printf '%s\n' "$out"
+fi
+
+# 5. hold / unhold idempotency, held run skips metadata+binary but updates plugins, unhold resumes
+new_case hold
+fake_opencode "$BIN" 2.5.1 "$CALL_LOG"
+out=$(run_oc hold 2>&1); rc1=$?
+out2=$(run_oc hold 2>&1); rc2=$?
+held_content=$(tr -d '[:space:]' < "$WORK/hold" 2>/dev/null || true)
+if [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] && [ "$held_content" = "2.5.1" ] \
+    && grep -q 'Already holding opencode 2.5.1' <<<"$out2"; then
+    ok "hold records active version and is idempotent"
+else
+    bad "hold rc1=$rc1 rc2=$rc2 content=$held_content"
+fi
+
+STUB_LATEST=9.9.9
+: > "$CALL_LOG"; : > "$CURL_LOG"; : > "$PATCH_LOG"
+out=$(run_oc 2>&1); rc=$?
+ver=$("$BIN" --version 2>/dev/null | awk '{print $NF}')
+if [ "$rc" -eq 0 ] && [ "$ver" = "v2.5.1" ] && [ ! -s "$CURL_LOG" ] \
+    && grep -q 'held at opencode 2.5.1' <<<"$out" \
+    && grep -q '^plugin update$' "$CALL_LOG" && grep -q '^plugin check$' "$CALL_LOG" \
+    && [ -s "$PATCH_LOG" ] && [ -z "$(ls "$WORK"/opencode-backup-* 2>/dev/null)" ]; then
+    ok "held update skips curl and binary swap, still updates plugins"
+else
+    bad "held update rc=$rc ver=$ver"
+    printf '%s\n' "$out"
+fi
+
+out=$(run_oc unhold 2>&1); rc1=$?
+out2=$(run_oc unhold 2>&1); rc2=$?
+if [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] && [ ! -e "$WORK/hold" ] \
+    && grep -q 'Not held' <<<"$out2"; then
+    ok "unhold removes hold and is idempotent"
+else
+    bad "unhold rc1=$rc1 rc2=$rc2"
+fi
+
+STUB_LATEST=9.9.9
+make_tgz 9.9.9 "$CASE/cli-9.9.9.tgz"
+STUB_TGZ="$CASE/cli-9.9.9.tgz"
+: > "$CURL_LOG"; : > "$CALL_LOG"
+out=$(run_oc 2>&1); rc=$?
+ver=$("$BIN" --version 2>/dev/null | awk '{print $NF}')
+if [ "$rc" -eq 0 ] && [ "$ver" = "v9.9.9" ] && grep -q 'update/api/latest' "$CURL_LOG" \
+    && grep -q '^plugin update$' "$CASE/pkg-calls.log"; then
+    ok "unhold resumes metadata check and binary update"
+else
+    bad "unhold resume rc=$rc ver=$ver"
+    printf '%s\n' "$out"
+fi
+
+# 6. hold version mismatch warns, updates hold to active version, keeps active binary
+new_case mismatch
+fake_opencode "$BIN" 2.5.1 "$CALL_LOG"
+printf '2.4.0\n' > "$WORK/hold"
+STUB_LATEST=9.9.9
+out=$(run_oc 2>&1); rc=$?
+held_content=$(tr -d '[:space:]' < "$WORK/hold" 2>/dev/null || true)
+ver=$("$BIN" --version 2>/dev/null | awk '{print $NF}')
+if [ "$rc" -eq 0 ] && [ "$ver" = "v2.5.1" ] && [ ! -s "$CURL_LOG" ] \
+    && [ "$held_content" = "2.5.1" ] \
+    && grep -q 'Active opencode version 2.5.1 differs from held version 2.4.0' <<<"$out" \
+    && grep -q '^plugin update$' "$CALL_LOG"; then
+    ok "hold mismatch warns, updates hold to active, keeps binary"
+else
+    bad "hold mismatch rc=$rc ver=$ver hold=$held_content"
+    printf '%s\n' "$out"
+fi
+
+# 7. hold refuses to record an unrecognized active version
+new_case badhold
+cat > "$BIN" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "--version" ]; then echo "garbage output"; exit 0; fi
+printf '%s\n' "\${*:-}" >> "$CALL_LOG"
+exit 0
+EOF
+chmod 755 "$BIN"
+out=$(run_oc hold 2>&1); rc=$?
+if [ "$rc" -eq 1 ] && [ ! -e "$WORK/hold" ] && grep -q 'Cannot determine the active opencode version' <<<"$out"; then
+    ok "hold rejects an unrecognized active version"
+else
+    bad "bad hold rc=$rc"
+    printf '%s\n' "$out"
+fi
+
+# 8. metadata failure returns nonzero but plugins are still processed
+new_case metafail
+fake_opencode "$BIN" 2.5.1 "$CALL_LOG"
+STUB_CURL_FAIL=1
+out=$(run_oc 2>&1); rc=$?
+ver=$("$BIN" --version 2>/dev/null | awk '{print $NF}')
+if [ "$rc" -eq 1 ] && [ "$ver" = "v2.5.1" ] \
+    && grep -q 'Cannot fetch a valid latest version' <<<"$out" \
+    && grep -q '^plugin update$' "$CALL_LOG" && grep -q '^plugin check$' "$CALL_LOG"; then
+    ok "metadata failure returns rc 1 and still runs plugins"
+else
+    bad "metadata failure rc=$rc ver=$ver"
+    printf '%s\n' "$out"
+fi
+
+# 9. backup failure aborts replacement and returns nonzero
+new_case backupfail
+fake_opencode "$BIN" 2.4.0 "$CALL_LOG"
+STUB_LATEST=2.5.1
+make_tgz 2.5.1 "$CASE/cli.tgz"
+STUB_TGZ="$CASE/cli.tgz"
+ORIG_CP=$(command -v cp)
+cat > "$CASE/bin/cp" <<STUB
+#!/usr/bin/env bash
+for a in "\$@"; do
+    case "\$a" in *opencode-backup-*) exit 1 ;; esac
+done
+exec "$ORIG_CP" "\$@"
+STUB
+chmod 755 "$CASE/bin/cp"
+out=$(run_oc 2>&1); rc=$?
+ver=$("$BIN" --version 2>/dev/null | awk '{print $NF}')
+if [ "$rc" -eq 1 ] && [ "$ver" = "v2.4.0" ] \
+    && grep -q 'Failed to back up' <<<"$out" \
+    && ls "$WORK"/cache/cli-linux-*-2.5.1.tgz >/dev/null 2>&1; then
+    ok "backup failure leaves binary intact, keeps cache, returns rc 1"
+else
+    bad "backup failure rc=$rc ver=$ver"
+    printf '%s\n' "$out"
+fi
+
+# 10. plugin update failure returns nonzero; plugin check stays best effort
+new_case pluginfail
+cat > "$BIN" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "--version" ]; then printf 'opencode v2.5.1\n'; exit 0; fi
+printf '%s\n' "\${*:-}" >> "$CALL_LOG"
+if [ "\${1:-}" = "plugin" ] && [ "\${2:-}" = "update" ]; then exit 1; fi
+exit 0
+EOF
+chmod 755 "$BIN"
+STUB_LATEST=2.5.1
+out=$(run_oc 2>&1); rc=$?
+if [ "$rc" -eq 1 ] && grep -q 'opencode plugin update failed' <<<"$out" \
+    && grep -q '^plugin check$' "$CALL_LOG"; then
+    ok "plugin update failure returns rc 1, plugin check still runs"
+else
+    bad "plugin update failure rc=$rc"
+    printf '%s\n' "$out"
+fi
+
+exit "$fail"

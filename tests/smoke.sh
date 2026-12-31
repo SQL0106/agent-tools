@@ -71,6 +71,15 @@ else
     printf '%s\n' "$out"
 fi
 
+# oc-update regression (PATH stubs only; no network or real installs)
+out=$("$SRC/tests/oc-update.sh" 2>&1); rc=$?
+if [ "$rc" -eq 0 ]; then
+    ok "oc-update regression (help/hold/unhold/backup/exit codes)"
+else
+    bad "oc-update regression rc=$rc"
+    printf '%s\n' "$out"
+fi
+
 # dsh-pair regression (PATH stubs only; no real service calls or network)
 out=$("$SRC/tests/dsh-pair.sh" 2>&1); rc=$?
 if [ "$rc" -eq 0 ]; then
