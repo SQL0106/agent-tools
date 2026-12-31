@@ -30,6 +30,8 @@
 
 10. **不碰用户环境**：安装/卸载应用、写 `/data/adb`、改系统或应用配置、启停服务/守护进程，一律先报代价再等确认。用户说「我自己正常用」「我自己来」时立即停手，只给操作路径。自己已经动过的，先原样还原并说明。
 
+11. **通用工作判据**：① 状态断言（已装/已改/一致/旧）只以用户实际生效路径的实测证据为准，不拿工具自检或自产报告替代；② 对象/范围/上游/指代不明时先查本机事实与近期记录，再复述确认，不凭常识猜；③ 用户否定当前方向或重复同一抱怨 = 停手信号：立即停下复述新理解并核对证据，不延续原动作；范围变了另开新包，同包只收纠偏、不塞新要求；④ 派发前列清交付物与文件所有权；目标未确认不派包、不碰远端。
+
 **听到这些关键词，先读对应文件再动**（共享文档都在 `~/.config/opencode/agents-docs/`；`~/` 开头的是本机层）：`rsh`/`wsh`/`sess`/连远端 → `ssh-tools.md`；`gh`/PR/issue/release → `gh.md`；`och`/压缩/`supermemory`/记忆 → `context-memory.md`；`DSH`/`state-keeper`/`teammate`/闸门 → `dsh.md`；`realme`/`RMX5062`/`Droidspaces`/`KernelSU`/容器 → **本机** `~/agents-docs/realme.md`（仅 realme 有；其它机器无此文件则跳过）；写代码/脚本/写提示词/改规则/改英文文案 → `general.md`；`opencode`/插件/MCP 注册/排障 → `opencode.md`；`deepseek`/搜索/抓网页 → `web.md`；子代理/并行/文档同步 → `subagents.md`；脱敏/密钥/`sudo` → `security.md`；`LSPosed`/`Xposed`/`hook`安卓应用/`APK 打包`/模块开发 → `android-module.md`。
 
 | 要做的事 | 读哪个文件 |
