@@ -41,6 +41,9 @@ Exit codes: `0` success; `1` service error, timeout, unreachable service, or no 
   use `--noproxy '*'`.
 - Reachability probes hit only the service HTTP root. They confirm that an address answers
   (`200`, `401`, or `403`) but do not validate or consume the one-time token.
+- Only one loopback link is printed, using the `localhost` hostname (the same listener as
+  `127.0.0.1`; browsers may treat the two names as different sites/storage), so there is no
+  separate `127.0.0.1` / `Local` line.
 - `--local` leaves configuration and listeners untouched, but still calls `opencode pair`, which
   creates a new in-memory one-time token; it does not consume existing tokens or write to disk.
 - A stopped service is only recognized from explicit `stopped` / not-running status output;
@@ -51,6 +54,7 @@ Exit codes: `0` success; `1` service error, timeout, unreachable service, or no 
 ## Tests
 
 `tests/oc-pair.sh` (also invoked by `tests/smoke.sh`) exercises `--help`, option conflicts,
-dependency preflight, proxy isolation, read-only `--local`, zero-link/token-parse failures,
+dependency preflight, proxy isolation, read-only `--local`, single loopback link
+(`localhost`, no `Local` duplicate), zero-link/token-parse failures,
 timeouts, `service set` failure, and `wait_up` listener checks using PATH stubs only; it never
 calls the real service or network.

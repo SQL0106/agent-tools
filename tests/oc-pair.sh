@@ -161,8 +161,11 @@ if [ "$rc" -eq 0 ] \
   && printf '%s' "$out" | grep -q 'auth/connect/testtoken' \
   && printf '%s' "$out" | grep -q 'LAN' \
   && printf '%s' "$out" | grep -q 'Public IPv6' \
-  && printf '%s' "$out" | grep -q 'Local' \
   && printf '%s' "$out" | grep -q 'localhost' \
+  && printf '%s' "$out" | grep -q 'http://localhost:49374/auth/connect/testtoken' \
+  && ! printf '%s' "$out" | grep -q 'Local' \
+  && [ "$(printf '%s\n' "$out" | grep -c 'http://localhost:49374/auth/connect/testtoken')" -eq 1 ] \
+  && ! printf '%s' "$out" | grep -q 'http://127\.0\.0\.1:49374/auth/connect/testtoken' \
   && ! grep -qE 'service (set|start|restart)' "$LOG_OC" \
   && grep -q '^service status$' "$LOG_OC" \
   && grep -q '^pair$' "$LOG_OC" \

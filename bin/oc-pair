@@ -312,7 +312,7 @@ reachable() {          # $1=url root-path probe (does not consume the one-time t
 }
 
 print_links() {
-  local out token rc port cur ch lan4 lan6 pub4 pub6 ts4 ts6 cel4 cel6 loc4 loc6 lh4 line found=0 v
+  local out token rc port cur ch lan4 lan6 pub4 pub6 ts4 ts6 cel4 cel6 lh line found=0 v
   out=$(run_opencode pair 2>&1); rc=$?
   if [ "$rc" -ne 0 ]; then
     if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
@@ -343,11 +343,9 @@ print_links() {
   [ "$ch" = "0.0.0.0" ] && echo "  ⚠ IPv4 only: public IPv6 links will not work; run oc-pair -y to switch to dual-stack ::"
   echo
 
-  # loopback addresses are not in scope global, add them separately
-  if has_v4 "$port"; then line=$(link_of 127.0.0.1 "$port" "$token"); reachable "$line" && set_once loc4 "$line"; fi
-  if has_v6 "$port"; then line=$(link_of "::1" "$port" "$token");      reachable "$line" && set_once loc6 "$line"; fi
-  # hostname form of loopback (browsers may treat localhost and 127.0.0.1 as different sites/storage)
-  if has_v4 "$port"; then line=$(link_of localhost "$port" "$token");  reachable "$line" && set_once lh4 "$line"; fi
+  # single loopback link under the localhost hostname (browsers may treat localhost
+  # and 127.0.0.1 as different sites/storage; both address the same local listener)
+  if has_v4 "$port"; then line=$(link_of localhost "$port" "$token");  reachable "$line" && set_once lh "$line"; fi
 
   # interface priority: physical NIC (0) > Tailscale (1) > others (2) > cellular (3)
   # virtual interfaces must be excluded: mihomo's Meta, docker0, veth, vgate etc. curl locally but are unreachable from outside = dead links
@@ -364,7 +362,7 @@ print_links() {
       ccmni*|rmnet*|wwan*|pdp*|clat*) set_once "cel$fam" "$line"; continue ;;
     esac
     case "$addr" in
-      127.*|::1)            set_once "loc$fam" "$line" ;;
+      127.*|::1)            continue ;;                              # loopback is printed once as localhost above
       198.18.*|198.19.*)    : ;;                                     # mihomo TUN fake-ip, unreachable from outside
       fdfe:dcba:9876::*)    : ;;                                     # mihomo Meta TUN v6
       fd7a:115c:a1e0:*)     set_once "ts$fam" "$line" ;;             # Tailscale v6
@@ -382,7 +380,7 @@ print_links() {
         print rank, $2, $4
       }' | sort -k1,1n -s)
 
-  for v in lan4 lan6 pub6 pub4 ts4 ts6 cel4 cel6 loc4 lh4; do
+  for v in lan4 lan6 pub6 pub4 ts4 ts6 cel4 cel6 lh; do
     [ -n "${!v:-}" ] && found=$((found + 1))
   done
 
@@ -394,8 +392,7 @@ print_links() {
   [ -n "${ts6:-}" ]  && echo "  🌐 Tailscale v6 $ts6"
   [ -n "${cel4:-}" ] && echo "  📶 Cellular     $cel4"
   [ -n "${cel6:-}" ] && echo "  📶 Cellular v6  $cel6"
-  [ -n "${loc4:-}" ] && echo "  💻 Local        $loc4"
-  [ -n "${lh4:-}" ]  && echo "  💻 localhost    $lh4"
+  [ -n "${lh:-}" ]    && echo "  💻 localhost    $lh"
   echo
   if [ "$found" -eq 0 ]; then
     warn "no reachable link passed verification"
