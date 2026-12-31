@@ -14,6 +14,7 @@ rebuilt by `oc-pair`, excluding virtual/fake-ip interfaces (docker, veth, mihomo
 | `oc-pair --v4` | Pair mode bound to IPv4-only `0.0.0.0` |
 | `oc-pair --local` | Show current listeners and verified links only; never sets, starts, or restarts the service |
 | `oc-pair --lock` | Bind back to loopback `127.0.0.1` and restart |
+| `oc-pair --mask` | Mask the token in printed links (first 4 and last 4 characters; safe for screenshots) |
 
 `--local`, `--lock`, and `--v4` are mutually exclusive; conflicting combinations exit `2` before
 any `opencode` command runs.
@@ -27,8 +28,8 @@ any `opencode` command runs.
 
 ## Dependencies and exit status
 
-Requires `opencode`, `curl`, `ss`, `ip`, and `timeout`; missing dependencies are reported before
-any probe or service change.
+Requires `opencode`, `curl`, `ss`, `ip`, `timeout`, and `hostname`; missing dependencies are
+reported before any probe or service change.
 
 Exit codes: `0` success; `1` service error, timeout, unreachable service, or no verified link;
 `2` invalid or conflicting options or invalid timeout values.
@@ -44,17 +45,27 @@ Exit codes: `0` success; `1` service error, timeout, unreachable service, or no 
 - Only one loopback link is printed, using the `localhost` hostname (the same listener as
   `127.0.0.1`; browsers may treat the two names as different sites/storage), so there is no
   separate `127.0.0.1` / `Local` line.
+- Link labels combine the accurate address category with the interface name, e.g.
+  `LAN IPv4 (wlan0)`, `Public IPv6 (wlan0)`, `Cellular IPv6 (ccmni0)`, `Tailscale IPv6 (tailscale0)`,
+  and `localhost`; no emoji are used.
+- `--mask` redacts the token in printed links only (`first4…last4`); reachability probes still use
+  the real one-time token, and masked links cannot be used to connect.
 - `--local` leaves configuration and listeners untouched, but still calls `opencode pair`, which
   creates a new in-memory one-time token; it does not consume existing tokens or write to disk.
 - A stopped service is only recognized from explicit `stopped` / not-running status output;
   timeout or unrecognized status output is treated as an error and never triggers `service
   set/start`.
 - Timeout, service-set failure, or zero verified links exit non-zero with a diagnostic.
+- Warnings and progress lines use plain ASCII `warning:` / `error:` on stderr; listener warnings
+  (missing IPv4/IPv6 listeners, IPv4-only hostname) do not get printed into the link table.
+- Output style is shared with `dsh-pair`: header `opencode serve (host:port)`, `listening: ...`
+  line, blank line, aligned plain-text `label  url` rows with `localhost` first, blank line, and
+  a closing note.
 
 ## Tests
 
 `tests/oc-pair.sh` (also invoked by `tests/smoke.sh`) exercises `--help`, option conflicts,
 dependency preflight, proxy isolation, read-only `--local`, single loopback link
-(`localhost`, no `Local` duplicate), zero-link/token-parse failures,
-timeouts, `service set` failure, and `wait_up` listener checks using PATH stubs only; it never
-calls the real service or network.
+(`localhost`, no `Local` duplicate), plain-text labels with interface names, `--mask`,
+zero-link/token-parse failures, timeouts, `service set` failure, and `wait_up` listener checks
+using PATH stubs only; it never calls the real service or network.

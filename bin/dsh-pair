@@ -10,72 +10,153 @@ set -uo pipefail
 
 # systemctl --user and journalctl --user require XDG_RUNTIME_DIR, which is not
 # set in non-login shells (containers, cron).
-if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then
-  export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u 2>/dev/null)" ]; then
+  export XDG_RUNTIME_DIR="/run/user/$(id -u 2>/dev/null)"
 fi
 
 PORT="${DSH_WEB_PORT:-3080}"
 UNIT="${DSH_WEB_UNIT:-dsh-web}"
+CMD_TIMEOUT="${DSH_PAIR_TIMEOUT:-30}"
 WAIT_SECONDS="${DSH_PAIR_WAIT:-120}"
 CONFIRM_RESTART=1
-MODE="pair"
+MODE=""
 MASK=0
 SHOWN=""
 TOKEN=""
 
 say()  { printf '%s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
+err()  { printf 'error: %s\n' "$*" >&2; }
 
 usage() {
   cat <<'EOF'
 Usage: dsh-pair [options]
 
-Ensure the DeepSeek Harness WebUI (dsh web) is running and print tokenized
-links for every reachable address.
+Ensure the DeepSeek Harness WebUI (dsh web) is running and print verified
+tokenized links for every reachable address. Without --local this starts an
+inactive service; --restart explicitly restarts it and rotates the token
+(asks first).
 
 Options:
   -y, --yes      allow automatic restarts (rotates the token) without prompting
-  --local        print only the localhost link
+  --local        show current listeners and links only (no start/restart)
   --restart      force a dsh-web restart to obtain a fresh token, then print links
   --mask         mask the token in printed links (safe for screenshots)
   -h, --help     show this help
 
+--local and --restart are mutually exclusive.
+
 Environment:
-  DSH_WEB_PORT   web port (default: 3080)
-  DSH_WEB_UNIT   systemd user unit (default: dsh-web)
-  DSH_PAIR_WAIT  seconds to wait for the launch URL (default: 120)
+  DSH_WEB_PORT      web port (default: 3080)
+  DSH_WEB_UNIT      systemd user unit (default: dsh-web)
+  DSH_PAIR_TIMEOUT  timeout in seconds for each external command (default: 30)
+  DSH_PAIR_WAIT     seconds to wait for the launch URL (default: 120)
+
+Dependencies:
+  systemctl, journalctl, curl, ss, ip, timeout, hostname; sudo (optional, journal fallback)
+
+Exit status:
+  0  success
+  1  service error, timed out, unreachable, or no verified link
+  2  invalid or conflicting command-line options
+
+Note: printed links are verified by following the token redirect to a final
+200 response. --mask prints a redacted token (not usable for access).
 EOF
+}
+
+set_mode() {           # $1=mode name (also the long option name)
+  if [ -n "$MODE" ] && [ "$MODE" != "$1" ]; then
+    err "conflicting options: --$MODE and --$1 cannot be combined"
+    exit 2
+  fi
+  MODE="$1"
 }
 
 for arg in "$@"; do
   case "$arg" in
     -y|--yes)  CONFIRM_RESTART=0 ;;
-    --local)   MODE="local" ;;
-    --restart) MODE="restart" ;;
+    --local)   set_mode local ;;
+    --restart) set_mode restart ;;
     --mask)    MASK=1 ;;
     -h|--help) usage; exit 0 ;;
-    *)         printf 'dsh-pair: unknown option: %s\n' "$arg" >&2; usage >&2; exit 2 ;;
+    *)         err "unknown option: $arg (try --help)"; exit 2 ;;
   esac
 done
+
+if [ -z "$MODE" ]; then
+  MODE="pair"
+fi
+
+case "$CMD_TIMEOUT" in
+  ''|0|*[!0-9]*)
+    err "DSH_PAIR_TIMEOUT must be a positive integer (got: '$CMD_TIMEOUT')"
+    exit 2
+    ;;
+esac
+case "$WAIT_SECONDS" in
+  ''|0|*[!0-9]*)
+    err "DSH_PAIR_WAIT must be a positive integer (got: '$WAIT_SECONDS')"
+    exit 2
+    ;;
+esac
+
+for dep in systemctl journalctl curl ss ip timeout hostname; do
+  command -v "$dep" >/dev/null 2>&1 || { err "required command not found: $dep"; exit 1; }
+done
+
+# ---------- external commands ----------
+
+# Run an external command with ambient proxy variables removed (local probes
+# and service queries must not be routed through an inherited proxy) and a
+# bounded timeout so a stuck child cannot hang the script.
+run_bounded() {
+  timeout --kill-after=2 "$CMD_TIMEOUT" \
+    env -u http_proxy -u https_proxy -u all_proxy -u ftp_proxy \
+        -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u FTP_PROXY \
+        -u NO_PROXY -u no_proxy \
+        "$@"
+}
+
+report_timeout() {     # $1=label $2=rc
+  if [ "$2" -eq 124 ] || [ "$2" -eq 137 ]; then
+    warn "$1 timed out after ${CMD_TIMEOUT}s"
+    return 0
+  fi
+  return 1
+}
 
 # ---------- journal access ----------
 
 # journalctl --user fails in containers where the user journal has no ACL
 # (realme); fall back to the system journal via sudo. Filtering by the unit's
 # invocation ID excludes tokens printed by previous dsh-web processes.
-if journalctl --user -n 0 --no-pager >/dev/null 2>&1; then
+if run_bounded journalctl --user -n 0 --no-pager >/dev/null 2>&1; then
   JOURNAL=(journalctl --user)
-elif sudo -n journalctl -n 0 --no-pager >/dev/null 2>&1; then
+elif run_bounded sudo -n journalctl -n 0 --no-pager >/dev/null 2>&1; then
   JOURNAL=(sudo -n journalctl)
 else
-  warn "cannot read the journal (journalctl --user and sudo -n journalctl both failed)"
+  err "cannot read the journal (journalctl --user and sudo -n journalctl both failed)"
   exit 1
 fi
 
 # ---------- service control ----------
 
-unit_active() {
-  systemctl --user is-active --quiet "$UNIT" 2>/dev/null
+unit_state() {         # 0=active 1=inactive 2=error
+  local rc
+  run_bounded systemctl --user is-active --quiet "$UNIT" 2>/dev/null; rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    3) return 1 ;;
+    124|137)
+      warn "systemctl is-active timed out after ${CMD_TIMEOUT}s"
+      return 2
+      ;;
+    *)
+      warn "systemctl is-active failed (rc=$rc)"
+      return 2
+      ;;
+  esac
 }
 
 confirm_restart() {
@@ -91,24 +172,34 @@ confirm_restart() {
 }
 
 start_service() {
-  say "→ starting $UNIT"
-  systemctl --user start "$UNIT"
+  local rc
+  say "starting $UNIT"
+  run_bounded systemctl --user start "$UNIT"; rc=$?
+  if [ "$rc" -ne 0 ]; then
+    report_timeout "systemctl start $UNIT" "$rc" || err "systemctl start $UNIT failed (rc=$rc)"
+    return 1
+  fi
 }
 
 restart_service() {
-  confirm_restart || { say "cancelled"; return 1; }
-  say "→ restarting $UNIT (token rotates)"
-  systemctl --user restart "$UNIT"
+  local rc
+  confirm_restart || { say "cancelled; nothing changed"; return 1; }
+  say "restarting $UNIT (token rotates)"
+  run_bounded systemctl --user restart "$UNIT"; rc=$?
+  if [ "$rc" -ne 0 ]; then
+    report_timeout "systemctl restart $UNIT" "$rc" || err "systemctl restart $UNIT failed (rc=$rc)"
+    return 1
+  fi
 }
 
 # ---------- token discovery ----------
 
 current_token() {
   local invocation
-  invocation=$(systemctl --user show -p InvocationID --value "$UNIT" 2>/dev/null || true)
+  invocation=$(run_bounded systemctl --user show -p InvocationID --value "$UNIT" 2>/dev/null || true)
   [ -n "$invocation" ] || return 0
-  "${JOURNAL[@]}" _SYSTEMD_INVOCATION_ID="$invocation" -n 500 --no-pager 2>/dev/null \
-    | sed -nE 's/.*dsh web: https?:\/\/[^ ]*[?&]token=([A-Za-z0-9_-]+).*/\1/p' \
+  run_bounded "${JOURNAL[@]}" _SYSTEMD_INVOCATION_ID="$invocation" -n 500 --no-pager 2>/dev/null \
+    | sed -nE 's/.*dsh web: https?:\/\/[^ ]*[?&]token=([^[:space:]]+).*/\1/p' \
     | tail -1
 }
 
@@ -125,25 +216,38 @@ wait_for_token() {
   done
 }
 
+mask_token() {
+  local t="$1"
+  if [ "${#t}" -gt 8 ]; then
+    printf '%s…%s' "${t:0:4}" "${t: -4}"
+  else
+    printf '***'
+  fi
+}
+
 # ---------- probing and links ----------
 
 COOKIE_JAR=$(mktemp "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/dsh-pair-cookie.XXXXXX")
 trap 'rm -f "$COOKIE_JAR"' EXIT
 
 listen_addrs() {
-  ss -lntH "sport = :$PORT" 2>/dev/null | awk '{print $4}' | sort -u
+  run_bounded ss -lntH "sport = :$PORT" 2>/dev/null | awk '{print $4}' | sort -u
+}
+
+listener_list() {
+  listen_addrs | tr '\n' ' ' | sed 's/ *$//'
 }
 
 probe_host() {
   local host="$1" url
   case "$host" in
-    *:*) url="http://[$host]:${PORT}/?token=$TOKEN" ;;
-    *)   url="http://${host}:${PORT}/?token=$TOKEN" ;;
+    *:*) url="http://[$host]:${PORT}/?token=${TOKEN}" ;;
+    *)   url="http://${host}:${PORT}/?token=${TOKEN}" ;;
   esac
   # A valid token answers 303 and sets a cookie; only the final 200 after
   # following the redirect proves token, Host trust fence, and bind all work.
   # --noproxy keeps ambient proxy settings out of local probes.
-  [ "$(curl --noproxy '*' -sL -c "$COOKIE_JAR" -b "$COOKIE_JAR" \
+  [ "$(run_bounded curl --noproxy '*' -sL -c "$COOKIE_JAR" -b "$COOKIE_JAR" \
     -o /dev/null -w '%{http_code}' -m 4 "$url" 2>/dev/null)" = "200" ]
 }
 
@@ -169,17 +273,43 @@ relay_warnings() {
   [ -n "$v6" ] || warn "relay has no [::] listener (IPv6 links unavailable)"
 }
 
+LINK_LABELS=()
+LINK_URLS=()
+
+add_link() {           # $1=label $2=url
+  LINK_LABELS+=("$1")
+  LINK_URLS+=("$2")
+}
+
+print_link_lines() {
+  local label width=0 w i
+  for label in "${LINK_LABELS[@]}"; do
+    w=${#label}
+    [ "$w" -gt "$width" ] && width=$w
+  done
+  for i in "${!LINK_LABELS[@]}"; do
+    printf '  %-*s  %s\n' "$width" "${LINK_LABELS[$i]}" "${LINK_URLS[$i]}"
+  done
+}
+
 print_links() {
-  local iface addr found=0
-  say "  listening: $(listen_addrs | tr '\n' ' ')"
+  local iface addr found=0 addrs
+  LINK_LABELS=()
+  LINK_URLS=()
+
+  addrs=$(listener_list)
+  say "  DeepSeek Harness WebUI ($(hostname):${PORT})"
+  say "  listening: ${addrs:-none}"
   if [ "$MODE" != "local" ]; then
     relay_warnings
   fi
-  say
 
+  # single loopback link under the localhost hostname (browsers may treat
+  # localhost and 127.0.0.1 as different sites/storage; both address the
+  # same local listener)
   if probe_host localhost; then
-    printf '  %-12s %s\n' "localhost" "$(url_for localhost)"
-    found=1
+    add_link "localhost" "$(url_for localhost)"
+    found=$((found + 1))
   fi
 
   if [ "$MODE" != "local" ]; then
@@ -195,11 +325,15 @@ print_links() {
         198.18.*|198.19.*|fdfe:dcba:9876:*)      continue ;;  # mihomo TUN fake-ip
       esac
       probe_host "$addr" || continue
-      printf '  %-12s %s\n' "$iface" "$(url_for "$addr")"
-      found=1
-    done < <(ip -o addr show scope global 2>/dev/null | awk '{print $2, $4}')
+      add_link "$iface" "$(url_for "$addr")"
+      found=$((found + 1))
+    done < <(run_bounded ip -o addr show scope global 2>/dev/null | awk '{print $2, $4}')
   fi
 
+  if [ "$found" -gt 0 ]; then
+    say
+    print_link_lines
+  fi
   say
   say "  The token changes on every dsh-web restart; an old token returns 401."
   if [ "$found" -eq 0 ]; then
@@ -212,21 +346,28 @@ print_links() {
 
 if [ "$MODE" = "restart" ]; then
   restart_service || exit 1
-elif ! unit_active; then
-  say "service $UNIT is not running"
-  start_service || exit 1
+else
+  unit_state
+  state=$?
+  if [ "$state" -eq 2 ]; then
+    exit 1
+  elif [ "$state" -eq 1 ]; then
+    if [ "$MODE" = "local" ]; then
+      err "service $UNIT is not running (run dsh-pair -y to start it)"
+      exit 1
+    fi
+    say "service $UNIT is not running"
+    start_service || exit 1
+  fi
 fi
 
 TOKEN=$(wait_for_token) || {
-  warn "no launch URL in journal for $UNIT within ${WAIT_SECONDS}s"
+  err "no launch URL in journal for $UNIT within ${WAIT_SECONDS}s"
   exit 1
 }
 if [ "$MASK" -eq 1 ]; then
-  SHOWN="${TOKEN:0:4}…${TOKEN: -4}"
+  SHOWN=$(mask_token "$TOKEN")
 else
   SHOWN="$TOKEN"
 fi
-
-say
-say "  DeepSeek Harness WebUI ($(hostname):${PORT})"
 print_links

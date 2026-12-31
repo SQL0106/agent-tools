@@ -71,4 +71,13 @@ else
     printf '%s\n' "$out"
 fi
 
+# dsh-pair regression (PATH stubs only; no real service calls or network)
+out=$("$SRC/tests/dsh-pair.sh" 2>&1); rc=$?
+if [ "$rc" -eq 0 ]; then
+    ok "dsh-pair regression (help/conflicts/proxy/timeout/links)"
+else
+    bad "dsh-pair regression rc=$rc"
+    printf '%s\n' "$out"
+fi
+
 exit "$fail"

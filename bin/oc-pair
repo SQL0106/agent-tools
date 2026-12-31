@@ -6,6 +6,7 @@
 #   oc-pair --v4       bind IPv4 only to 0.0.0.0 (when IPv6 is not needed)
 #   oc-pair --local    change neither configuration nor listeners; show current listeners and working links only
 #   oc-pair --lock     bind the service back to loopback 127.0.0.1 and restart
+#   oc-pair --mask     mask the token in printed links (safe for screenshots)
 #
 # `opencode pair` prints its own link list whose address families depend on the opencode
 # version, and it does not filter out fake-ip interfaces; this script therefore takes only
@@ -19,6 +20,7 @@ EXPOSE="::"          # on Linux "::" = dual-stack (accepts both IPv4 and IPv6)
 LOOP="127.0.0.1"
 CONFIRM=1
 MODE=""
+MASK=0
 OC_TIMEOUT="${OC_PAIR_TIMEOUT:-30}"
 WAIT_SECONDS="${OC_PAIR_WAIT:-15}"
 
@@ -39,6 +41,7 @@ Options:
   --local        show current listeners and links only (no set/start/restart)
   --lock         bind the service back to loopback 127.0.0.1 and restart
   --v4           bind IPv4 only to 0.0.0.0 (pair mode only; not with --local/--lock)
+  --mask         mask the token in printed links (safe for screenshots)
   -h, --help     show this help
 
 --local, --lock and --v4 are mutually exclusive.
@@ -48,7 +51,7 @@ Environment:
   OC_PAIR_WAIT     seconds to wait for the service to settle after start/restart (default: 15)
 
 Dependencies:
-  opencode, curl, ss, ip, timeout
+  opencode, curl, ss, ip, timeout, hostname
 
 Exit status:
   0  success
@@ -56,7 +59,8 @@ Exit status:
   2  invalid or conflicting command-line options
 
 Note: reachability probes check that the service HTTP root answers on each
-address; they do not validate or consume the one-time pairing token.
+address; they do not validate or consume the one-time pairing token. --mask
+prints a redacted token (not usable for access).
 EOF
 }
 
@@ -74,6 +78,7 @@ for arg in "$@"; do
     --local)   set_mode local ;;
     --lock)    set_mode lock ;;
     --v4)      set_mode v4 ;;
+    --mask)    MASK=1 ;;
     -h|--help) usage; exit 0 ;;
     *)         err "unknown option: $arg (try --help)"; exit 2 ;;
   esac
@@ -99,7 +104,7 @@ case "$WAIT_SECONDS" in
     ;;
 esac
 
-for dep in opencode curl ss ip timeout; do
+for dep in opencode curl ss ip timeout hostname; do
   command -v "$dep" >/dev/null 2>&1 || { err "required command not found: $dep"; exit 1; }
 done
 
@@ -225,10 +230,10 @@ wait_up() {            # $1=desired hostname; verifies URL hostname + listeners
 confirm() {
   [ "$CONFIRM" -eq 0 ] && return 0
   if [ ! -t 0 ]; then
-    say "non-interactive environment; refusing to restart the service. Pass -y to confirm." >&2
+    warn "non-interactive stdin; pass -y to allow a restart"
     return 1
   fi
-  printf '   Restarting interrupts running sessions (history stays on disk). Continue? [y/N] '
+  printf 'Restarting interrupts running sessions (history stays on disk). Continue? [y/N] '
   read -r a || return 1
   case "$a" in y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac
 }
@@ -246,7 +251,7 @@ ensure_listen() {     # $1 = desired hostname
   local want="$1" ch cur out rc
   if ! query_status; then
     if [ "$STATUS_STATE" = "down" ]; then
-      say "→ service not running: setting hostname=$want and starting it"
+      say "service not running: setting hostname=$want and starting it"
       service_set_hostname "$want" || return 1
       out=$(run_opencode service start 2>&1); rc=$?
       if [ "$rc" -ne 0 ]; then
@@ -266,12 +271,12 @@ ensure_listen() {     # $1 = desired hostname
       return 0
     fi
     if [ "$want" = "::" ]; then
-      echo "→ hostname=:: but listeners are incomplete (v4=$(has_v4 "$UPORT" && echo yes || echo no), v6=$(has_v6 "$UPORT" && echo yes || echo no)); restarting to fix"
+      say "hostname=:: but listeners are incomplete (v4=$(has_v4 "$UPORT" && echo yes || echo no), v6=$(has_v6 "$UPORT" && echo yes || echo no)); restarting to fix"
     else
-      say "→ hostname=$want but listeners do not match (listening: $(listen_addrs "$UPORT" | tr '\n' ' ')); restarting to fix"
+      say "hostname=$want but listeners do not match (listening: $(listen_addrs "$UPORT" | tr '\n' ' ' | sed 's/ *$//')); restarting to fix"
     fi
   else
-    say "→ currently listening on $ch, need $want (service restart required)"
+    say "currently listening on $ch, need $want (service restart required)"
   fi
   confirm || { say "cancelled; nothing changed"; return 1; }
   service_set_hostname "$want" || return 1
@@ -311,8 +316,39 @@ reachable() {          # $1=url root-path probe (does not consume the one-time t
   esac
 }
 
+mask_token() {
+  local t="$1"
+  if [ "${#t}" -gt 8 ]; then
+    printf '%s…%s' "${t:0:4}" "${t: -4}"
+  else
+    printf '***'
+  fi
+}
+
+LINK_LABELS=()
+LINK_URLS=()
+
+add_link() {           # $1=label $2=url
+  LINK_LABELS+=("$1")
+  LINK_URLS+=("$2")
+}
+
+print_link_lines() {
+  local label width=0 w i
+  for label in "${LINK_LABELS[@]}"; do
+    w=${#label}
+    [ "$w" -gt "$width" ] && width=$w
+  done
+  for i in "${!LINK_LABELS[@]}"; do
+    printf '  %-*s  %s\n' "$width" "${LINK_LABELS[$i]}" "${LINK_URLS[$i]}"
+  done
+}
+
 print_links() {
-  local out token rc port cur ch lan4 lan6 pub4 pub6 ts4 ts6 cel4 cel6 lh line found=0 v
+  local out token rc port cur ch lan4 lan6 pub4 pub6 ts4 ts6 cel4 cel6 lh found=0 v line shown_line addrs
+  local if_lan4="" if_lan6="" if_pub4="" if_pub6="" if_ts4="" if_ts6="" if_cel4="" if_cel6=""
+  LINK_LABELS=()
+  LINK_URLS=()
   out=$(run_opencode pair 2>&1); rc=$?
   if [ "$rc" -ne 0 ]; then
     if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
@@ -336,16 +372,27 @@ print_links() {
     return 1
   fi
   cur="$STATUS_URL"; split_url "$cur"; port="$UPORT"; ch="${UHOST:-}"
+  if [ "$MASK" -eq 1 ]; then
+    shown=$(mask_token "$token")
+  else
+    shown="$token"
+  fi
 
-  echo "  Open a link to connect. Links work once and expire in 5 minutes."
-  echo
-  echo -n "  listening: "; listen_addrs "$port" | tr '\n' ' '; echo " (hostname=$ch)"
-  [ "$ch" = "0.0.0.0" ] && echo "  ⚠ IPv4 only: public IPv6 links will not work; run oc-pair -y to switch to dual-stack ::"
-  echo
+  addrs=$(listen_addrs "$port" | tr '\n' ' ' | sed 's/ *$//')
+  say "  opencode serve ($(hostname):$port)"
+  say "  listening: ${addrs:-none} (hostname=${ch:-unknown})"
+  if [ "$ch" = "0.0.0.0" ]; then
+    warn "IPv4 only: public IPv6 links will not work; run oc-pair -y to switch to dual-stack ::"
+  fi
 
   # single loopback link under the localhost hostname (browsers may treat localhost
   # and 127.0.0.1 as different sites/storage; both address the same local listener)
-  if has_v4 "$port"; then line=$(link_of localhost "$port" "$token");  reachable "$line" && set_once lh "$line"; fi
+  if has_v4 "$port"; then
+    line=$(link_of localhost "$port" "$token")
+    if reachable "$line"; then
+      set_once lh "$(link_of localhost "$port" "$shown")"
+    fi
+  fi
 
   # interface priority: physical NIC (0) > Tailscale (1) > others (2) > cellular (3)
   # virtual interfaces must be excluded: mihomo's Meta, docker0, veth, vgate etc. curl locally but are unreachable from outside = dead links
@@ -358,17 +405,18 @@ print_links() {
     [ "$fam" = 6 ] && ! has_v6 "$port" && continue
     line=$(link_of "$addr" "$port" "$token")
     reachable "$line" || continue
+    shown_line=$(link_of "$addr" "$port" "$shown")
     case "$iface" in
-      ccmni*|rmnet*|wwan*|pdp*|clat*) set_once "cel$fam" "$line"; continue ;;
+      ccmni*|rmnet*|wwan*|pdp*|clat*) set_once "cel$fam" "$shown_line"; set_once "if_cel$fam" "$iface"; continue ;;
     esac
     case "$addr" in
       127.*|::1)            continue ;;                              # loopback is printed once as localhost above
       198.18.*|198.19.*)    : ;;                                     # mihomo TUN fake-ip, unreachable from outside
       fdfe:dcba:9876::*)    : ;;                                     # mihomo Meta TUN v6
-      fd7a:115c:a1e0:*)     set_once "ts$fam" "$line" ;;             # Tailscale v6
-      100.6[4-9].*|100.[7-9][0-9].*|100.1[0-2][0-7].*) set_once "ts$fam" "$line" ;;
-      10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|f[cd]*) set_once "lan$fam" "$line" ;;
-      *)                    set_once "pub$fam" "$line" ;;            # public address
+      fd7a:115c:a1e0:*)     set_once "ts$fam" "$shown_line"; set_once "if_ts$fam" "$iface" ;;             # Tailscale v6
+      100.6[4-9].*|100.[7-9][0-9].*|100.1[0-2][0-7].*) set_once "ts$fam" "$shown_line"; set_once "if_ts$fam" "$iface" ;;
+      10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|f[cd]*) set_once "lan$fam" "$shown_line"; set_once "if_lan$fam" "$iface" ;;
+      *)                    set_once "pub$fam" "$shown_line"; set_once "if_pub$fam" "$iface" ;;            # public address
     esac
   done < <(ip -o addr show scope global 2>/dev/null | awk '
       $2 ~ /^(lo|Meta|docker.*|veth.*|br-[0-9a-f]+|virbr.*|vgate.*|tun.*|tap.*|dummy.*|drmr.*|ifb.*)$/ { next }
@@ -380,25 +428,30 @@ print_links() {
         print rank, $2, $4
       }' | sort -k1,1n -s)
 
-  for v in lan4 lan6 pub6 pub4 ts4 ts6 cel4 cel6 lh; do
+  for v in lh lan4 lan6 pub6 pub4 ts4 ts6 cel4 cel6; do
     [ -n "${!v:-}" ] && found=$((found + 1))
   done
 
-  [ -n "${lan4:-}" ] && echo "  🏠 LAN          $lan4"
-  [ -n "${lan6:-}" ] && echo "  🏠 LAN v6       $lan6"
-  [ -n "${pub6:-}" ] && echo "  🌍 Public IPv6  $pub6"
-  [ -n "${pub4:-}" ] && echo "  🌍 Public IPv4  $pub4"
-  [ -n "${ts4:-}" ]  && echo "  🌐 Tailscale    $ts4"
-  [ -n "${ts6:-}" ]  && echo "  🌐 Tailscale v6 $ts6"
-  [ -n "${cel4:-}" ] && echo "  📶 Cellular     $cel4"
-  [ -n "${cel6:-}" ] && echo "  📶 Cellular v6  $cel6"
-  [ -n "${lh:-}" ]    && echo "  💻 localhost    $lh"
-  echo
+  [ -n "${lh:-}" ] && add_link "localhost" "$lh"
+  [ -n "${lan4:-}" ] && add_link "LAN IPv4 (${if_lan4})" "$lan4"
+  [ -n "${lan6:-}" ] && add_link "LAN IPv6 (${if_lan6})" "$lan6"
+  [ -n "${pub6:-}" ] && add_link "Public IPv6 (${if_pub6})" "$pub6"
+  [ -n "${pub4:-}" ] && add_link "Public IPv4 (${if_pub4})" "$pub4"
+  [ -n "${ts4:-}" ]  && add_link "Tailscale IPv4 (${if_ts4})" "$ts4"
+  [ -n "${ts6:-}" ]  && add_link "Tailscale IPv6 (${if_ts6})" "$ts6"
+  [ -n "${cel4:-}" ] && add_link "Cellular IPv4 (${if_cel4})" "$cel4"
+  [ -n "${cel6:-}" ] && add_link "Cellular IPv6 (${if_cel6})" "$cel6"
+
+  if [ "$found" -gt 0 ]; then
+    say
+    print_link_lines
+  fi
+  say
+  say "  One-time links; open within 5 minutes, rerun oc-pair after they expire."
   if [ "$found" -eq 0 ]; then
     warn "no reachable link passed verification"
     return 1
   fi
-  echo "  One-time links; open within 5 minutes, rerun oc-pair after they expire."
 }
 
 # ---------- main ----------
@@ -411,13 +464,13 @@ case "$MODE" in
       exit 1
     fi
     split_url "$STATUS_URL"
-    has_v4 "$UPORT" || echo "  listening: $(listen_addrs "$UPORT" | tr '\n' ' ') (hostname=${UHOST:-}) — ⚠ no IPv4 listener"
-    has_v6 "$UPORT" || echo "  ⚠ no IPv6 listener (normal with hostname=0.0.0.0; run oc-pair -y to switch to :: for public v6)" >&2
+    has_v4 "$UPORT" || warn "no IPv4 listener on port $UPORT (hostname=${UHOST:-none})"
+    has_v6 "$UPORT" || warn "no IPv6 listener on port $UPORT (normal with hostname=0.0.0.0; run oc-pair -y to switch to :: for public IPv6)"
     print_links || exit 1
     ;;
   lock)
     ensure_listen "$LOOP" || exit 1
-    echo "✓ service restricted back to loopback ($LOOP)"
+    say "service restricted to loopback ($LOOP)"
     ;;
   pair)
     ensure_listen "$EXPOSE" || exit 1

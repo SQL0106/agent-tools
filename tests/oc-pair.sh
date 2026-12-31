@@ -17,7 +17,7 @@ ok()  { printf 'ok   %s\n' "$*"; }
 bad() { printf 'FAIL %s\n' "$*"; fail=1; }
 
 # Symlink the shell utilities oc-pair relies on from the real PATH.
-for tool in bash env timeout grep head sed awk sort date sleep tr cat; do
+for tool in bash env timeout grep head sed awk sort date sleep tr cat hostname; do
   path=$(PATH="$ORIG_PATH" command -v "$tool" 2>/dev/null) || {
     printf 'FAIL test setup: required host command not found: %s\n' "$tool" >&2
     exit 1
@@ -111,6 +111,7 @@ if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q '^Usage: oc-pair' \
   && printf '%s\n' "$out" | grep -q -- '--local' \
   && printf '%s\n' "$out" | grep -q -- '--lock' \
   && printf '%s\n' "$out" | grep -q -- '--v4' \
+  && printf '%s\n' "$out" | grep -q -- '--mask' \
   && printf '%s\n' "$out" | grep -q -- '-h, --help' \
   && ! printf '%s\n' "$out" | grep -qE 'set -uo pipefail|^EXPOSE=|^LOOP=|OC_PAIR_TIMEOUT='; then
   ok "--help prints usage without leaking code"
@@ -159,11 +160,14 @@ out=$(env PATH="$STUB_ALL" STUB_OC_LOG="$LOG_OC" STUB_CURL_LOG="$LOG_CURL" \
   "$TARGET" --local 2>"$ERR"); rc=$?
 if [ "$rc" -eq 0 ] \
   && printf '%s' "$out" | grep -q 'auth/connect/testtoken' \
-  && printf '%s' "$out" | grep -q 'LAN' \
-  && printf '%s' "$out" | grep -q 'Public IPv6' \
+  && printf '%s' "$out" | grep -q 'opencode serve (' \
+  && printf '%s' "$out" | grep -q 'listening: \*:49374 (hostname=::)' \
+  && printf '%s' "$out" | grep -q 'LAN IPv4 (wlan0)' \
+  && printf '%s' "$out" | grep -q 'Public IPv6 (wlan0)' \
   && printf '%s' "$out" | grep -q 'localhost' \
   && printf '%s' "$out" | grep -q 'http://localhost:49374/auth/connect/testtoken' \
   && ! printf '%s' "$out" | grep -q 'Local' \
+  && ! printf '%s' "$out" | grep -qE '🏠|🌍|📶|💻|⚠|✓|→' \
   && [ "$(printf '%s\n' "$out" | grep -c 'http://localhost:49374/auth/connect/testtoken')" -eq 1 ] \
   && ! printf '%s' "$out" | grep -q 'http://127\.0\.0\.1:49374/auth/connect/testtoken' \
   && ! grep -qE 'service (set|start|restart)' "$LOG_OC" \
@@ -174,6 +178,17 @@ if [ "$rc" -eq 0 ] \
   ok "--local ignores ambient proxies and stays read-only"
 else
   bad "--local proxy/read-only regression (rc=$rc, stderr=$(cat "$ERR"))"
+fi
+
+# --- --mask redacts the token in printed links ---
+out=$(env PATH="$STUB_ALL" "$TARGET" --local --mask 2>"$WORK/mask.err"); rc=$?
+if [ "$rc" -eq 0 ] \
+  && printf '%s' "$out" | grep -q 'auth/connect/test…oken' \
+  && ! printf '%s' "$out" | grep -q 'auth/connect/testtoken' \
+  && printf '%s' "$out" | grep -q 'localhost'; then
+  ok "--mask prints redacted links only"
+else
+  bad "--mask regression (rc=$rc, stderr=$(cat "$WORK/mask.err"))"
 fi
 
 # --- --local never restarts even when hostname/listeners differ ---
