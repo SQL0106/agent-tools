@@ -30,13 +30,13 @@
 
 10. **不碰用户环境**：安装/卸载应用、写 `/data/adb`、改系统或应用配置、启停服务/守护进程，一律先报代价再等确认。用户说「我自己正常用」「我自己来」时立即停手，只给操作路径。自己已经动过的，先原样还原并说明。
 
-**听到这些关键词，先读对应文件再动**（共享文档都在 `~/.config/opencode/agents-docs/`；`~/` 开头的是本机层）：`rsh`/`wsh`/`sess`/连远端 → `ssh-tools.md`；`gh`/PR/issue/release → `gh.md`；`och`/压缩/`supermemory`/记忆 → `context-memory.md`；`DSH`/`state-keeper`/`teammate`/闸门 → `dsh.md`；`realme`/`RMX5062`/`Droidspaces`/`KernelSU`/容器 → **本机** `~/agents-docs/realme.md`（仅 realme 有；其它机器无此文件则跳过）；写代码/脚本/改英文文案 → `general.md`；`opencode`/插件/MCP 注册/排障 → `opencode.md`；`deepseek`/搜索/抓网页 → `web.md`；子代理/并行/文档同步 → `subagents.md`；脱敏/密钥/`sudo` → `security.md`；`LSPosed`/`Xposed`/`hook`安卓应用/`APK 打包`/模块开发 → `android-module.md`。
+**听到这些关键词，先读对应文件再动**（共享文档都在 `~/.config/opencode/agents-docs/`；`~/` 开头的是本机层）：`rsh`/`wsh`/`sess`/连远端 → `ssh-tools.md`；`gh`/PR/issue/release → `gh.md`；`och`/压缩/`supermemory`/记忆 → `context-memory.md`；`DSH`/`state-keeper`/`teammate`/闸门 → `dsh.md`；`realme`/`RMX5062`/`Droidspaces`/`KernelSU`/容器 → **本机** `~/agents-docs/realme.md`（仅 realme 有；其它机器无此文件则跳过）；写代码/脚本/写提示词/改规则/改英文文案 → `general.md`；`opencode`/插件/MCP 注册/排障 → `opencode.md`；`deepseek`/搜索/抓网页 → `web.md`；子代理/并行/文档同步 → `subagents.md`；脱敏/密钥/`sudo` → `security.md`；`LSPosed`/`Xposed`/`hook`安卓应用/`APK 打包`/模块开发 → `android-module.md`。
 
 | 要做的事 | 读哪个文件 |
 |---|---|
 | 记忆分层、上下文压缩、长期记忆、历史查询（`session-search`；任意 SQL 用 `sqlite3 -readonly`） | `~/.config/opencode/agents-docs/context-memory.md` |
 | 子代理契约、共享规则层 git 同步 | `~/.config/opencode/agents-docs/subagents.md` |
-| 行为总则：不确定/对外确认、工具选择、禁全盘、代码/脚本写作规范（含英文文案）、Git、语言；GitHub `gh` 与禁 curl | `~/.config/opencode/agents-docs/general.md`（GitHub 细节见同目录 `gh.md`） |
+| 行为总则：不确定/对外确认、工具选择、禁全盘、代码/脚本写作规范（含英文文案）、提示词/规则写作规范、Git、语言；GitHub `gh` 与禁 curl | `~/.config/opencode/agents-docs/general.md`（GitHub 细节见同目录 `gh.md`） |
 | SSH `rsh`/`wsh`/`sess` 全部参数与坑；密钥、sudo、内容脱敏 | `~/.config/opencode/agents-docs/ssh-tools.md`（密钥与脱敏见同目录 `security.md`） |
 | opencode 本体维护、配置、插件、排障；DSH 编排 | `~/.config/opencode/agents-docs/opencode.md`（DSH 见同目录 `dsh.md`；容器细节见本机 `~/agents-docs/`） |
 | 网页搜索抓取、计费与兜底 | `~/.config/opencode/agents-docs/web.md` |
