@@ -74,7 +74,7 @@ fi
 # oc-update regression (PATH stubs only; no network or real installs)
 out=$("$SRC/tests/oc-update.sh" 2>&1); rc=$?
 if [ "$rc" -eq 0 ]; then
-    ok "oc-update regression (help/hold/unhold/backup/exit codes)"
+    ok "oc-update regression (help/hold/unhold/npm/backup/exit codes)"
 else
     bad "oc-update regression rc=$rc"
     printf '%s\n' "$out"

@@ -33,7 +33,8 @@ set -uo pipefail
 META_URL="https://opencode.ai/update/api/latest/cli/npm"
 WORK="${OC_UPDATE_WORK:-$HOME/.agent-oc}"
 HOLD_FILE="$WORK/hold"
-NPM_GLOBAL_DIR="/usr/local/lib/node_modules/@opencode/cli"
+NPM_GLOBAL_DIR="${OC_NPM_GLOBAL_DIR:-/usr/local/lib/node_modules/@opencode/cli}"
+NPM_PREFIX="${OC_NPM_PREFIX:-$(dirname "$(dirname "$(dirname "$NPM_GLOBAL_DIR")")")}"
 
 log()  { printf '\033[38;5;214m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[0;31m!!! %s\033[0m\n' "$*" >&2; }
@@ -51,6 +52,10 @@ Usage:
 Environment:
   OC_BIN                    Override the opencode binary install target
   OC_UPDATE_WORK            State and cache directory (default: \$HOME/.agent-oc)
+  OC_NPM_GLOBAL_DIR         Override the npm global package dir (default:
+                            /usr/local/lib/node_modules/@opencode/cli)
+  OC_NPM_PREFIX             Override the npm install prefix (default: the
+                            directory containing node_modules for OC_NPM_GLOBAL_DIR)
   SUDO_PASS                 sudo password, passed on stdin only (never printed)
 
 State:
@@ -259,15 +264,19 @@ update_main() {
             # Install into /usr/local/lib via a non-global --prefix: same layout as a global install, but
             # npm 10's `npm i -g` ignores --omit=optional and pulls all 4 linux-x64 variants (~1.1G).
             # --no-save keeps /usr/local/lib free of package.json, matching a global install.
+            # NPM_PREFIX is /usr/local/lib (three dirname levels above node_modules/@opencode/cli:
+            # cli -> @opencode -> node_modules -> lib); passing a parent of node_modules here would
+            # install into a nested node_modules tree instead of the global layout.
             log "npm install mode (--omit=optional, only the preferred platform variant) -> @opencode/cli@$latest"
-            if [ ! -w "$(dirname "$NPM_GLOBAL_DIR")" ] \
-                || { [ -d "$(dirname "$NPM_GLOBAL_DIR")/node_modules" ] && [ ! -w "$(dirname "$NPM_GLOBAL_DIR")/node_modules" ]; } \
+            if [ ! -w "$NPM_PREFIX" ] \
+                || { [ -d "$NPM_PREFIX/node_modules" ] && [ ! -w "$NPM_PREFIX/node_modules" ]; } \
+                || { [ -d "$(dirname "$NPM_GLOBAL_DIR")" ] && [ ! -w "$(dirname "$NPM_GLOBAL_DIR")" ]; } \
                 || { [ -d "$NPM_GLOBAL_DIR" ] && [ ! -w "$NPM_GLOBAL_DIR" ]; }; then
                 SUDO="sudo"
             else
                 SUDO=""
             fi
-            if run_root npm i --omit=optional --no-save --prefix "$(dirname "$NPM_GLOBAL_DIR")" "@opencode/cli@$latest"; then
+            if run_root npm i --omit=optional --no-save --prefix "$NPM_PREFIX" "@opencode/cli@$latest"; then
                 hash -r 2>/dev/null || true
                 installed="$(ver_of "$NPM_GLOBAL_DIR/bin/opencode.exe" || true)"
                 if [ "$installed" = "$latest" ]; then
