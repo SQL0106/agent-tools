@@ -1,36 +1,163 @@
 #!/usr/bin/env bash
-# oc-pair.sh — one-shot pairing: expose the opencode service over LAN / public IPv6 / Tailscale and print ready-to-open links
+# oc-pair — one-shot pairing: expose the opencode service over LAN / public IPv6 / Tailscale and print ready-to-open links.
 #
 #   oc-pair            auto-set hostname=:: (dual-stack IPv4+IPv6) when needed + restart the service (drops current sessions, asks first)
 #   oc-pair -y         same, without confirmation (for scripts/automation)
 #   oc-pair --v4       bind IPv4 only to 0.0.0.0 (when IPv6 is not needed)
-#   oc-pair --local    change nothing; show current listeners and working links only
+#   oc-pair --local    change neither configuration nor listeners; show current listeners and working links only
 #   oc-pair --lock     bind the service back to loopback 127.0.0.1 and restart
 #
-# Note: `opencode pair` itself only enumerates IPv4 (especially when bound to 0.0.0.0) and does not filter 198.18;
-# so this script only takes the one-time token from it and rebuilds links from the real NICs + actual listener families.
+# `opencode pair` prints its own link list whose address families depend on the opencode
+# version, and it does not filter out fake-ip interfaces; this script therefore takes only
+# the one-time token from it and rebuilds links from the real NICs and actual listener families.
+#
+# Reachability probes only check that the service HTTP root answers on an address; they do
+# not validate or consume the one-time pairing token.
 set -uo pipefail
 
 EXPOSE="::"          # on Linux "::" = dual-stack (accepts both IPv4 and IPv6)
 LOOP="127.0.0.1"
 CONFIRM=1
-MODE="pair"
+MODE=""
+OC_TIMEOUT="${OC_PAIR_TIMEOUT:-30}"
+WAIT_SECONDS="${OC_PAIR_WAIT:-15}"
+
+say()  { printf '%s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+err()  { printf 'error: %s\n' "$*" >&2; }
+
+usage() {
+  cat <<'EOF'
+Usage: oc-pair [options]
+
+Expose the opencode serve instance on the LAN / public IPv6 and print working
+one-time pairing links. Without options this switches hostname to :: (dual-stack)
+and restarts the service when needed (asks before restarting).
+
+Options:
+  -y, --yes      allow service restarts without prompting
+  --local        show current listeners and links only (no set/start/restart)
+  --lock         bind the service back to loopback 127.0.0.1 and restart
+  --v4           bind IPv4 only to 0.0.0.0 (pair mode only; not with --local/--lock)
+  -h, --help     show this help
+
+--local, --lock and --v4 are mutually exclusive.
+
+Environment:
+  OC_PAIR_TIMEOUT  timeout in seconds for each opencode command (default: 30)
+  OC_PAIR_WAIT     seconds to wait for the service to settle after start/restart (default: 15)
+
+Dependencies:
+  opencode, curl, ss, ip, timeout
+
+Exit status:
+  0  success
+  1  service error, timed out, unreachable, or no verified link
+  2  invalid or conflicting command-line options
+
+Note: reachability probes check that the service HTTP root answers on each
+address; they do not validate or consume the one-time pairing token.
+EOF
+}
+
+set_mode() {           # $1=mode name (also the long option name)
+  if [ -n "$MODE" ] && [ "$MODE" != "$1" ]; then
+    err "conflicting options: --$MODE and --$1 cannot be combined"
+    exit 2
+  fi
+  MODE="$1"
+}
 
 for arg in "$@"; do
   case "$arg" in
     -y|--yes)  CONFIRM=0 ;;
-    --local)   MODE="local" ;;
-    --lock)    MODE="lock" ;;
-    --v4)      MODE="pair"; EXPOSE="0.0.0.0" ;;
-    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
-    *) echo "unknown argument: $arg (try --help)" >&2; exit 2 ;;
+    --local)   set_mode local ;;
+    --lock)    set_mode lock ;;
+    --v4)      set_mode v4 ;;
+    -h|--help) usage; exit 0 ;;
+    *)         err "unknown option: $arg (try --help)"; exit 2 ;;
   esac
 done
 
-command -v opencode >/dev/null 2>&1 || { echo "opencode command not found" >&2; exit 1; }
+if [ -z "$MODE" ]; then
+  MODE="pair"
+elif [ "$MODE" = "v4" ]; then
+  MODE="pair"
+  EXPOSE="0.0.0.0"
+fi
 
-# ---------- URL / port ----------
-status_url() { opencode service status 2>&1 | grep -oE 'https?://[^[:space:]]+' | head -1; }
+case "$OC_TIMEOUT" in
+  ''|0|*[!0-9]*)
+    err "OC_PAIR_TIMEOUT must be a positive integer (got: '$OC_TIMEOUT')"
+    exit 2
+    ;;
+esac
+case "$WAIT_SECONDS" in
+  ''|0|*[!0-9]*)
+    err "OC_PAIR_WAIT must be a positive integer (got: '$WAIT_SECONDS')"
+    exit 2
+    ;;
+esac
+
+for dep in opencode curl ss ip timeout; do
+  command -v "$dep" >/dev/null 2>&1 || { err "required command not found: $dep"; exit 1; }
+done
+
+# ---------- opencode invocation ----------
+
+# Run an opencode subcommand with ambient proxy variables removed (opencode talks
+# to its own local listener, which inherited proxies can misroute) and a bounded
+# timeout so a stuck child cannot hang the script.
+run_opencode() {
+  timeout --kill-after=2 "$OC_TIMEOUT" \
+    env -u http_proxy -u https_proxy -u all_proxy -u ftp_proxy \
+        -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u FTP_PROXY \
+        -u NO_PROXY -u no_proxy \
+        opencode "$@"
+}
+
+report_failure() {     # $1=label $2=rc $3=output
+  if [ "$2" -eq 124 ] || [ "$2" -eq 137 ]; then
+    err "opencode $1 timed out after ${OC_TIMEOUT}s"
+  else
+    err "opencode $1 failed (rc=$2): ${3:-<no output>}"
+  fi
+}
+
+# ---------- service status ----------
+
+STATUS_URL=""
+STATUS_STATE=""        # up | down | error
+
+# Query the service URL. Returns 0 when running (STATUS_URL set), 1 when the
+# service reports itself stopped, 2 on timeout or unrecognized output — callers
+# must treat 2 as an error rather than mistaking it for a stopped service.
+query_status() {
+  local out rc
+  STATUS_URL=""
+  out=$(run_opencode service status 2>&1); rc=$?
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    warn "opencode service status timed out after ${OC_TIMEOUT}s"
+    STATUS_STATE="error"
+    return 2
+  fi
+  STATUS_URL=$(printf '%s\n' "$out" | grep -oE 'https?://[^[:space:]]+' | head -1)
+  if [ -n "$STATUS_URL" ]; then
+    STATUS_STATE="up"
+    return 0
+  fi
+  if printf '%s\n' "$out" | grep -qiE 'stopped|not running|no service|not started|inactive'; then
+    STATUS_STATE="down"
+    return 1
+  fi
+  if [ "$rc" -ne 0 ]; then
+    warn "opencode service status failed (rc=$rc): ${out:-<no output>}"
+  else
+    warn "unexpected 'opencode service status' output: ${out:-<empty>}"
+  fi
+  STATUS_STATE="error"
+  return 2
+}
 
 split_url() {          # $1=URL → UHOST / UPORT
   local u="$1"
@@ -44,61 +171,120 @@ split_url() {          # $1=URL → UHOST / UPORT
   [ -n "${UPORT:-}" ] || UPORT=49374
 }
 
-wait_up() {
-  for _ in $(seq 1 30); do
-    [ -n "$(status_url)" ] && return 0
-    sleep 0.5
-  done
-  echo "warning: service not ready within 15s" >&2
-  return 1
-}
-
-confirm() {
-  [ "$CONFIRM" -eq 0 ] && return 0
-  if [ ! -t 0 ]; then
-    echo "non-interactive environment; refusing to restart the service. Pass -y to confirm." >&2
-    return 1
-  fi
-  printf '   Restarting interrupts running sessions (history stays on disk). Continue? [y/N] ' 
-  read -r a || return 1
-  case "$a" in y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac
-}
-
 # ---------- listener state ----------
-port="${UPORT:-}"      # overwritten from status later
+
 listen_addrs() {       # $1=port → one listener address per line
   ss -lntH "sport = :$1" 2>/dev/null | awk '{print $4}' | sort -u
 }
 has_v6() { listen_addrs "$1" | grep -qE '^\[|^\*:'; }
 has_v4() { listen_addrs "$1" | grep -qE '^(\*:|0\.0\.0\.0:|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:)'; }
 
-ensure_listen() {     # $1 = desired hostname
-  local want="$1" cur ch
-  cur=$(status_url)
-  if [ -z "$cur" ]; then
-    echo "→ service not running: setting hostname=$want and starting it"
-    opencode service set hostname "$want" >/dev/null 2>&1
-    opencode service start || return 1
-    wait_up
-    return
+listeners_ok() {       # $1=desired hostname $2=port
+  local want="$1" port="$2" addrs
+  addrs=$(listen_addrs "$port")
+  [ -n "$addrs" ] || return 1
+  case "$want" in
+    "::")
+      printf '%s\n' "$addrs" | grep -qE '^\*:|^\[::\]:' && has_v4 "$port" && has_v6 "$port"
+      ;;
+    "0.0.0.0")
+      printf '%s\n' "$addrs" | grep -qE '^\*:|^0\.0\.0\.0:'
+      ;;
+    *:*)
+      printf '%s\n' "$addrs" | grep -qF "[$want]:$port"
+      ;;
+    *)
+      printf '%s\n' "$addrs" | grep -qF "$want:$port"
+      ;;
+  esac
+}
+
+wait_up() {            # $1=desired hostname; verifies URL hostname + listeners
+  local want="$1" deadline
+  deadline=$(( $(date +%s) + WAIT_SECONDS ))
+  while :; do
+    query_status
+    if [ "$STATUS_STATE" = "up" ]; then
+      split_url "$STATUS_URL"
+      if [ "${UHOST:-}" = "$want" ] && listeners_ok "$want" "$UPORT"; then
+        return 0
+      fi
+    fi
+    [ "$(date +%s)" -ge "$deadline" ] && break
+    sleep 0.5
+  done
+  if [ "$STATUS_STATE" = "up" ]; then
+    split_url "$STATUS_URL"
+    warn "service did not settle on hostname=$want with complete listeners within ${WAIT_SECONDS}s (status host=${UHOST:-}, port=${UPORT:-})"
+  else
+    warn "service not ready with hostname=$want within ${WAIT_SECONDS}s"
   fi
+  return 1
+}
+
+confirm() {
+  [ "$CONFIRM" -eq 0 ] && return 0
+  if [ ! -t 0 ]; then
+    say "non-interactive environment; refusing to restart the service. Pass -y to confirm." >&2
+    return 1
+  fi
+  printf '   Restarting interrupts running sessions (history stays on disk). Continue? [y/N] '
+  read -r a || return 1
+  case "$a" in y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac
+}
+
+service_set_hostname() {   # $1=hostname
+  local out rc
+  out=$(run_opencode service set hostname "$1" 2>&1); rc=$?
+  if [ "$rc" -ne 0 ]; then
+    report_failure "service set hostname $1" "$rc" "$out"
+    return 1
+  fi
+}
+
+ensure_listen() {     # $1 = desired hostname
+  local want="$1" ch cur out rc
+  if ! query_status; then
+    if [ "$STATUS_STATE" = "down" ]; then
+      say "→ service not running: setting hostname=$want and starting it"
+      service_set_hostname "$want" || return 1
+      out=$(run_opencode service start 2>&1); rc=$?
+      if [ "$rc" -ne 0 ]; then
+        report_failure "service start" "$rc" "$out"
+        return 1
+      fi
+      wait_up "$want"
+      return
+    fi
+    err "cannot determine opencode service status; refusing to change service configuration"
+    return 1
+  fi
+  cur="$STATUS_URL"
   split_url "$cur"; ch="${UHOST:-}"
   if [ "$ch" = "$want" ]; then
-    if [ "$want" = "::" ] && { ! has_v4 "$UPORT" || ! has_v6 "$UPORT"; }; then
-      echo "→ hostname=:: but listeners are incomplete (v4=$(has_v4 "$UPORT" && echo yes || echo no), v6=$(has_v6 "$UPORT" && echo yes || echo no)); restarting to fix"
-    else
+    if listeners_ok "$want" "$UPORT"; then
       return 0
     fi
+    if [ "$want" = "::" ]; then
+      echo "→ hostname=:: but listeners are incomplete (v4=$(has_v4 "$UPORT" && echo yes || echo no), v6=$(has_v6 "$UPORT" && echo yes || echo no)); restarting to fix"
+    else
+      say "→ hostname=$want but listeners do not match (listening: $(listen_addrs "$UPORT" | tr '\n' ' ')); restarting to fix"
+    fi
   else
-    echo "→ currently listening on $ch, need $want (service restart required)"
+    say "→ currently listening on $ch, need $want (service restart required)"
   fi
-  confirm || { echo "cancelled; nothing changed"; return 1; }
-  opencode service set hostname "$want" >/dev/null 2>&1 || return 1
-  opencode service restart || return 1
-  wait_up
+  confirm || { say "cancelled; nothing changed"; return 1; }
+  service_set_hostname "$want" || return 1
+  out=$(run_opencode service restart 2>&1); rc=$?
+  if [ "$rc" -ne 0 ]; then
+    report_failure "service restart" "$rc" "$out"
+    return 1
+  fi
+  wait_up "$want"
 }
 
 # ---------- build links ----------
+
 link_of() {            # $1=addr $2=port $3=token
   case "$1" in
     *:*) printf 'http://[%s]:%s/auth/connect/%s' "$1" "$2" "$3" ;;
@@ -115,19 +301,41 @@ set_once() {           # $1=varname $2=value (keep the first entry per category)
 reachable() {          # $1=url root-path probe (does not consume the one-time token)
   local u="$1" code
   u=${u%/auth/connect/*}/
-  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$u" 2>/dev/null)
-  [ "$code" = "200" ] || [ "$code" = "401" ] || [ "$code" = "403" ]
+  # --noproxy keeps ambient proxy settings out of the probe. Any HTTP response
+  # from the service counts as reachable (200 on the root page, 401/403 auth
+  # challenge); connection failures (000) and other statuses are rejected.
+  code=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 2 "$u" 2>/dev/null)
+  case "$code" in
+    200|401|403) return 0 ;;
+    *)           return 1 ;;
+  esac
 }
 
 print_links() {
-  local out token port cur ch lan4 lan6 ts4 ts6 loc4 loc6 lh4 line
-  out=$(opencode pair 2>&1) || { printf '%s\n' "$out"; return 1; }
+  local out token rc port cur ch lan4 lan6 pub4 pub6 ts4 ts6 cel4 cel6 loc4 loc6 lh4 line found=0 v
+  out=$(run_opencode pair 2>&1); rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+      warn "opencode pair timed out after ${OC_TIMEOUT}s"
+    else
+      warn "opencode pair failed (rc=$rc)"
+      printf '%s\n' "$out" >&2
+    fi
+    return 1
+  fi
   token=$(printf '%s\n' "$out" | grep -oE '/auth/connect/[A-Za-z0-9_-]+' | head -1 | sed 's#.*/##')
   if [ -z "$token" ]; then
-    printf '%s\n' "$out"          # output format changed: pass it through unchanged
-    return 0
+    warn "could not parse a pairing token from 'opencode pair' output (format may have changed)"
+    printf '%s\n' "$out" >&2
+    return 1
   fi
-  cur=$(status_url); split_url "$cur"; port="$UPORT"; ch="${UHOST:-}"
+  if ! query_status; then
+    if [ "$STATUS_STATE" = "down" ]; then
+      err "service not running: opencode service start"
+    fi
+    return 1
+  fi
+  cur="$STATUS_URL"; split_url "$cur"; port="$UPORT"; ch="${UHOST:-}"
 
   echo "  Open a link to connect. Links work once and expire in 5 minutes."
   echo
@@ -174,6 +382,10 @@ print_links() {
         print rank, $2, $4
       }' | sort -k1,1n -s)
 
+  for v in lan4 lan6 pub6 pub4 ts4 ts6 cel4 cel6 loc4 lh4; do
+    [ -n "${!v:-}" ] && found=$((found + 1))
+  done
+
   [ -n "${lan4:-}" ] && echo "  🏠 LAN          $lan4"
   [ -n "${lan6:-}" ] && echo "  🏠 LAN v6       $lan6"
   [ -n "${pub6:-}" ] && echo "  🌍 Public IPv6  $pub6"
@@ -185,18 +397,26 @@ print_links() {
   [ -n "${loc4:-}" ] && echo "  💻 Local        $loc4"
   [ -n "${lh4:-}" ]  && echo "  💻 localhost    $lh4"
   echo
+  if [ "$found" -eq 0 ]; then
+    warn "no reachable link passed verification"
+    return 1
+  fi
   echo "  One-time links; open within 5 minutes, rerun oc-pair after they expire."
 }
 
 # ---------- main ----------
 case "$MODE" in
   local)
-    cur=$(status_url)
-    if [ -z "$cur" ]; then echo "service not running: opencode service start" >&2; exit 1; fi
-    split_url "$cur"
+    if ! query_status; then
+      if [ "$STATUS_STATE" = "down" ]; then
+        err "service not running: opencode service start"
+      fi
+      exit 1
+    fi
+    split_url "$STATUS_URL"
     has_v4 "$UPORT" || echo "  listening: $(listen_addrs "$UPORT" | tr '\n' ' ') (hostname=${UHOST:-}) — ⚠ no IPv4 listener"
     has_v6 "$UPORT" || echo "  ⚠ no IPv6 listener (normal with hostname=0.0.0.0; run oc-pair -y to switch to :: for public v6)" >&2
-    print_links
+    print_links || exit 1
     ;;
   lock)
     ensure_listen "$LOOP" || exit 1
@@ -204,6 +424,6 @@ case "$MODE" in
     ;;
   pair)
     ensure_listen "$EXPOSE" || exit 1
-    print_links
+    print_links || exit 1
     ;;
 esac
