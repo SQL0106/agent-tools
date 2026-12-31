@@ -23,6 +23,7 @@ Everything is a single-file CLI (POSIX sh / bash / Python 3 standard library) wi
 | `oc-pair` | Generate local / LAN / public IPv6 pairing links for the opencode server | [docs/oc-pair.md](docs/oc-pair.md) |
 | `dsh-pair` | Pair with DeepSeek Harness WebUI: start/restart `dsh-web`, warn on missing relay listeners, print verified tokenized links | [docs/dsh-pair.md](docs/dsh-pair.md) |
 | `net-verify` | Local network configuration self-check (TUN/mihomo selector/DNS/mirror HTTP); `--quiet` works with a timer | [docs/net-verify.md](docs/net-verify.md) |
+| `sync-obsidian` | Obsidian vault Git sync: commit, fetch/rebase or merge, push; read-only `--status`/`--dry-run`, `--json` | [docs/sync-obsidian.md](docs/sync-obsidian.md) |
 
 `oc-update` is the single updater for opencode on every host, including the npm-global layout on Fedora. Do not keep a separate `sudo npm update` in an `upgrade` shell alias: it mutates the npm-global package independently of `oc-update`, so `hold` has no effect on that path (`oc-update` also derives the npm `--prefix` correctly from the global package directory). The active binary is resolved from `PATH` (first executable whose version can be read, ignoring shell aliases and nonexistent/non-executable `~/.opencode/bin/opencode` leftovers); `OC_BIN` overrides only when it points to an executable file.
 
@@ -61,7 +62,7 @@ cd ~/agent-tools
 Verification:
 
 ```sh
-for t in rsh rshc wsh sess ssh-unlock sudo-run session-search och mcpctl oc-update dsh-update oc-pair dsh-pair net-verify; do
+for t in rsh rshc wsh sess ssh-unlock sudo-run session-search och mcpctl oc-update dsh-update oc-pair dsh-pair net-verify sync-obsidian; do
     command -v "$t" && readlink "$HOME/.local/bin/$t"
 done
 ```

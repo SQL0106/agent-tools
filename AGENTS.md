@@ -49,6 +49,7 @@ install.sh    symlink installation + optional ssh-agent unit
 | `bin/dsh-pair` | DeepSeek Harness WebUI pairing (systemd user unit + relay), details in docs/dsh-pair.md |
 | `bin/net-verify` | Local network self-check (TUN/mihomo/DNS/mirror), see docs/net-verify.md; `--timers` installs timers |
 | `bin/archive-scan-compress` | In-place compression of self-scanned archive images (jpg/png → AVIF) and image-only PDFs; dry-run by default, `--apply` modifies files, see `--help` |
+| `bin/sync-obsidian` | Obsidian vault Git sync (`--status`/`--dry-run`/`--json`), see docs/sync-obsidian.md; tests in `tests/sync-obsidian.sh` |
 | `rules/shared/` | Shared rules layer (same git source on all three machines); `./install.sh --rules` installs symlinks, `--rules --check` verifies |
 
 `androidctl`, `apkcap` and `capdb` remain separate repositories and are not merged here; third-party tools are not bundled either.

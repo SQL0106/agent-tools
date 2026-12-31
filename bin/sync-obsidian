@@ -1,0 +1,1449 @@
+#!/usr/bin/env python3
+"""sync-obsidian — sync an Obsidian vault Git repository with its remote.
+
+Stages all working-tree changes, commits them when something changed, fetches
+and integrates remote work (rebase by default), then pushes. The repository's
+.git/config is left untouched: Git is invoked with a per-command
+safe.directory entry, and GitHub SSH remotes are contacted over HTTPS using the
+authenticated `gh` CLI as a credential helper.
+
+Modes:
+  (default)   stage, commit, fetch, integrate, and push
+  --status    print local repository state (no network access, no writes)
+  --dry-run   print the sync plan after a read-only remote check (no writes)
+
+Exit codes:
+  0  synced, already up to date, or status/dry-run completed
+  1  unexpected Git or system error
+  2  invalid command-line usage
+  3  merge/rebase conflict (operation aborted, local commits kept)
+  4  another sync is already running for this vault
+  5  network or authentication error
+  6  repository problem (missing vault, not a Git repo, detached HEAD,
+     wrong branch, unfinished operation, missing remote)
+
+Environment:
+  OBSIDIAN_VAULT_DIR    default vault path (overridden by --vault)
+  OBSIDIAN_SYNC_BRANCH  default branch (overridden by --branch)
+  OBSIDIAN_SYNC_REMOTE  default remote name (overridden by --remote)
+"""
+
+import argparse
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from typing import Any, Dict, List, Optional, Tuple
+
+VERSION = "1.0.0"
+
+DEFAULT_VAULT = "/storage/emulated/0/Documents/Composition"
+DEFAULT_BRANCH = "main"
+DEFAULT_REMOTE = "origin"
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+EXIT_CONFLICT = 3
+EXIT_LOCKED = 4
+EXIT_NETWORK = 5
+EXIT_REPO = 6
+
+GITHUB_HTTPS_RE = re.compile(r"^https://github\.com(?:/|$)", re.IGNORECASE)
+GITHUB_SSH_RE = re.compile(
+    r"^(?:ssh://)?(?:[^@/\s]+@)?github\.com(?::22)?[/:](.+?)/?$", re.IGNORECASE
+)
+BRANCH_RE = re.compile(r"^(?!-)[A-Za-z0-9._/-]+$")
+REMOTE_NAME_RE = re.compile(r"^(?!-)[A-Za-z0-9._-]+$")
+
+AUTH_PATTERNS = (
+    "authentication failed",
+    "could not read username",
+    "terminal prompts disabled",
+    "invalid username or password",
+    "http basic: access denied",
+    "permission denied (publickey",
+    "the requested url returned error: 401",
+    "the requested url returned error: 403",
+    "remote: permission to",
+    "repository not found",
+    "bad credentials",
+    "gh auth login",
+    "not logged into any github hosts",
+    "no oauth token",
+    "authorization failed",
+)
+NETWORK_PATTERNS = (
+    "could not resolve host",
+    "could not resolve proxy",
+    "failed to connect",
+    "couldn't connect to server",
+    "connection timed out",
+    "operation timed out",
+    "connection refused",
+    "connection reset",
+    "network is unreachable",
+    "unable to access",
+    "ssl",
+    "tls",
+    "gnutls",
+    "curl 6",
+    "curl 7",
+    "curl 28",
+    "curl 35",
+    "curl 56",
+)
+
+IN_PROGRESS_MARKERS = (
+    ("MERGE_HEAD", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+    ("BISECT_LOG", "bisect"),
+    ("rebase-merge", "rebase"),
+    ("rebase-apply", "rebase"),
+)
+
+
+class SyncFailure(Exception):
+    """A user-facing failure with a stable exit code and machine-readable fields."""
+
+    def __init__(
+        self,
+        exit_code: int,
+        kind: str,
+        message: str,
+        *,
+        details: Optional[str] = None,
+        files: Optional[List[str]] = None,
+        hint: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+        self.kind = kind
+        self.message = message
+        self.details = details
+        self.files = files
+        self.hint = hint
+
+    def to_dict(self) -> Dict[str, Any]:
+        data: Dict[str, Any] = {"kind": self.kind, "message": self.message}
+        if self.files is not None:
+            data["files"] = self.files
+        if self.hint:
+            data["hint"] = self.hint
+        if self.details:
+            data["details"] = self.details
+        return data
+
+
+class Config:
+    """Resolved command-line options plus derived repository and URL settings."""
+
+    def __init__(self) -> None:
+        self.vault: str = ""
+        self.vault_real: str = ""
+        self.branch: str = ""
+        self.remote: str = ""
+        self.remote_url: Optional[str] = None
+        self.strategy: str = "rebase"
+        self.message: Optional[str] = None
+        self.no_push: bool = False
+        self.dry_run: bool = False
+        self.status: bool = False
+        self.json: bool = False
+        self.verbose: bool = False
+        self.configured_url: Optional[str] = None
+        self.effective_url: Optional[str] = None
+        self.auth_helper: bool = False
+
+    @property
+    def mode(self) -> str:
+        if self.status:
+            return "status"
+        if self.dry_run:
+            return "dry_run"
+        return "sync"
+
+
+def redact_url(url: Optional[str]) -> str:
+    """Hide inline credentials in a URL before displaying it."""
+    if not url:
+        return "(none)"
+    return re.sub(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@", r"\1***@", url)
+
+
+def sanitize_text(text: Optional[str]) -> str:
+    """Strip any inline credentials from captured command output."""
+    if not text:
+        return ""
+    return re.sub(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@", r"\1***@", text).strip()
+
+
+def derive_effective_url(configured_url: str) -> str:
+    """Map a GitHub SSH remote URL to HTTPS; leave every other URL unchanged."""
+    url = configured_url.strip()
+    match = GITHUB_SSH_RE.match(url)
+    if match:
+        path = match.group(1)
+        if path.endswith(".git"):
+            path = path[:-4]
+        return f"https://github.com/{path}.git"
+    return url
+
+
+def describe_transport(cfg: Config) -> str:
+    if not cfg.effective_url:
+        return "no remote"
+    if GITHUB_HTTPS_RE.match(cfg.effective_url) and cfg.auth_helper:
+        return "HTTPS via gh credential helper"
+    if cfg.remote_url or (cfg.effective_url != cfg.configured_url):
+        return "URL override for this run only"
+    return "configured remote"
+
+
+class GitRunner:
+    """Run Git against the vault without touching global Git configuration."""
+
+    def __init__(self, cfg: Config, *, enable_overrides: bool = True) -> None:
+        self.cfg = cfg
+        self.base: List[str] = [
+            "git",
+            "-C",
+            cfg.vault_real,
+            "-c",
+            f"safe.directory={cfg.vault_real}",
+            "-c",
+            "core.quotepath=false",
+        ]
+        if enable_overrides:
+            if cfg.auth_helper:
+                self.base += [
+                    "-c",
+                    "credential.https://github.com.helper=",
+                    "-c",
+                    "credential.https://github.com.helper=!gh auth git-credential",
+                ]
+
+    def run(
+        self,
+        args: List[str],
+        *,
+        read_only: bool = False,
+    ) -> subprocess.CompletedProcess:
+        env = os.environ.copy()
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env["LC_ALL"] = "C"
+        env["GCM_INTERACTIVE"] = "never"
+        if read_only:
+            env["GIT_OPTIONAL_LOCKS"] = "0"
+        if self.cfg.verbose:
+            shown = " ".join(
+                shlex.quote(redact_url(part)) for part in self.base + args
+            )
+            print(f"+ {shown}", file=sys.stderr)
+        return subprocess.run(
+            self.base + args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            stdin=subprocess.DEVNULL,
+        )
+
+
+def git_error(proc: subprocess.CompletedProcess) -> str:
+    return sanitize_text((proc.stderr or "") + "\n" + (proc.stdout or ""))
+
+
+def emit(cfg: Config, line: str) -> None:
+    if not cfg.json:
+        print(line, flush=True)
+
+
+def default_commit_message() -> str:
+    return "📱 mobile sync: " + datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def validate_branch_name(parser: argparse.ArgumentParser, branch: str) -> None:
+    if (
+        not branch
+        or not BRANCH_RE.match(branch)
+        or ".." in branch
+        or branch.endswith("/")
+        or branch.endswith(".lock")
+        or branch.startswith("/")
+    ):
+        parser.error(f"invalid branch name: {branch!r}")
+
+
+def validate_remote_name(parser: argparse.ArgumentParser, remote: str) -> None:
+    if not remote or not REMOTE_NAME_RE.match(remote):
+        parser.error(f"invalid remote name: {remote!r}")
+
+
+def lock_path_for(cfg: Config) -> str:
+    cache_root = os.environ.get("XDG_CACHE_HOME", "").strip() or os.path.join(
+        os.path.expanduser("~"), ".cache"
+    )
+    directory = os.path.join(cache_root, "sync-obsidian")
+    digest = hashlib.sha256(cfg.vault_real.encode("utf-8")).hexdigest()[:12]
+    return os.path.join(directory, f"{digest}.lock")
+
+
+def acquire_lock(cfg: Config) -> Tuple[int, str]:
+    path = lock_path_for(cfg)
+    directory = os.path.dirname(path)
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        raise SyncFailure(
+            EXIT_ERROR,
+            "lock_error",
+            f"Cannot open lock file {path}: {exc.strerror or exc}",
+        )
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        holder = ""
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                pid = handle.read().strip()
+            if pid:
+                holder = f", held by PID {pid}"
+        except OSError:
+            pass
+        os.close(fd)
+        raise SyncFailure(
+            EXIT_LOCKED,
+            "lock_busy",
+            f"Another sync is already running for {cfg.vault_real} (lock: {path}{holder}).",
+        )
+    except OSError as exc:
+        os.close(fd)
+        raise SyncFailure(
+            EXIT_ERROR,
+            "lock_error",
+            f"Cannot lock {path}: {exc.strerror or exc}",
+        )
+    os.ftruncate(fd, 0)
+    os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+    return fd, path
+
+
+def release_lock(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def lock_status(cfg: Config) -> Tuple[Optional[bool], str]:
+    """Return (held, path); held is None if the lock file could not be inspected."""
+    path = lock_path_for(cfg)
+    if not os.path.exists(path):
+        return False, path
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return None, path
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True, path
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False, path
+    except OSError:
+        return None, path
+    finally:
+        os.close(fd)
+
+
+def validate_vault(cfg: Config, git: GitRunner) -> None:
+    if not os.path.isdir(cfg.vault_real):
+        raise SyncFailure(
+            EXIT_REPO,
+            "vault_missing",
+            f"Vault directory does not exist: {cfg.vault_real}",
+        )
+    bare = git.run(["rev-parse", "--is-bare-repository"], read_only=True)
+    if bare.returncode != 0:
+        raise SyncFailure(
+            EXIT_REPO,
+            "not_a_git_repo",
+            f"Not a Git repository: {cfg.vault_real}",
+            details=git_error(bare),
+        )
+    if bare.stdout.strip() == "true":
+        raise SyncFailure(
+            EXIT_REPO,
+            "bare_repository",
+            f"Vault path is a bare repository; a work tree is required: {cfg.vault_real}",
+        )
+    top = git.run(["rev-parse", "--show-toplevel"], read_only=True)
+    if top.returncode != 0:
+        raise SyncFailure(
+            EXIT_REPO,
+            "not_a_git_repo",
+            f"Cannot determine repository root for {cfg.vault_real}",
+            details=git_error(top),
+        )
+    top_path = os.path.realpath(top.stdout.strip())
+    if top_path != cfg.vault_real:
+        raise SyncFailure(
+            EXIT_REPO,
+            "not_repo_root",
+            f"Vault path {cfg.vault_real} is not the repository root (root is {top_path}).",
+        )
+    head = git.run(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], read_only=True)
+    if head.returncode != 0:
+        raise SyncFailure(
+            EXIT_REPO,
+            "no_commits",
+            f"Repository has no commits yet: {cfg.vault_real}",
+        )
+
+
+def git_dir_path(git: GitRunner) -> str:
+    proc = git.run(["rev-parse", "--absolute-git-dir"], read_only=True)
+    if proc.returncode != 0:
+        raise SyncFailure(
+            EXIT_ERROR,
+            "git_error",
+            "Cannot locate the repository's .git directory.",
+            details=git_error(proc),
+        )
+    return proc.stdout.strip()
+
+
+def in_progress_operations(git: GitRunner) -> List[str]:
+    git_dir = git_dir_path(git)
+    found: List[str] = []
+    for marker, _name in IN_PROGRESS_MARKERS:
+        if os.path.exists(os.path.join(git_dir, marker)):
+            found.append(marker)
+    return found
+
+
+def tracking_ref(cfg: Config) -> str:
+    return f"refs/remotes/{cfg.remote}/{cfg.branch}"
+
+
+def ref_exists(git: GitRunner, ref: str) -> bool:
+    return (
+        git.run(["rev-parse", "--verify", "--quiet", ref], read_only=True).returncode
+        == 0
+    )
+
+
+def get_sha(git: GitRunner, rev: str) -> str:
+    proc = git.run(["rev-parse", "--verify", rev], read_only=True)
+    if proc.returncode != 0:
+        raise SyncFailure(
+            EXIT_ERROR,
+            "git_error",
+            f"Cannot resolve Git revision {rev}.",
+            details=git_error(proc),
+        )
+    return proc.stdout.strip()
+
+
+def short_sha(git: GitRunner, rev: str) -> str:
+    proc = git.run(["rev-parse", "--short", rev], read_only=True)
+    if proc.returncode != 0:
+        return rev[:7]
+    return proc.stdout.strip()
+
+
+def commit_subject(git: GitRunner, rev: str = "HEAD") -> str:
+    proc = git.run(["log", "-1", "--format=%s", rev], read_only=True)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def count_range(git: GitRunner, rev_range: str) -> int:
+    proc = git.run(["rev-list", "--count", rev_range], read_only=True)
+    if proc.returncode != 0:
+        raise SyncFailure(
+            EXIT_ERROR,
+            "git_error",
+            f"Cannot count commits in {rev_range}.",
+            details=git_error(proc),
+        )
+    try:
+        return int(proc.stdout.strip())
+    except ValueError:
+        raise SyncFailure(
+            EXIT_ERROR, "git_error", f"Unexpected git rev-list output: {proc.stdout!r}"
+        )
+
+
+def ahead_behind(git: GitRunner, ref: str) -> Tuple[int, int]:
+    proc = git.run(
+        ["rev-list", "--left-right", "--count", f"HEAD...{ref}"], read_only=True
+    )
+    if proc.returncode != 0:
+        raise SyncFailure(
+            EXIT_ERROR,
+            "git_error",
+            f"Cannot compare HEAD with {ref}.",
+            details=git_error(proc),
+        )
+    parts = proc.stdout.split()
+    if len(parts) != 2:
+        raise SyncFailure(
+            EXIT_ERROR, "git_error", f"Unexpected rev-list output: {proc.stdout!r}"
+        )
+    return int(parts[0]), int(parts[1])
+
+
+def worktree_changes(git: GitRunner) -> List[str]:
+    proc = git.run(
+        ["status", "--porcelain=v1", "--untracked-files=normal"], read_only=True
+    )
+    if proc.returncode != 0:
+        raise SyncFailure(
+            EXIT_ERROR,
+            "git_error",
+            "git status failed.",
+            details=git_error(proc),
+        )
+    changes: List[str] = []
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        changes.append(line[3:] if len(line) > 3 else line.strip())
+    return changes
+
+
+def ensure_identity(git: GitRunner) -> None:
+    for var in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
+        proc = git.run(["var", var], read_only=True)
+        if proc.returncode != 0:
+            raise SyncFailure(
+                EXIT_ERROR,
+                "identity",
+                "Git author identity is not configured; set user.name and user.email "
+                "(for example with `git config --global user.name ...`), then retry.",
+                details=git_error(proc),
+            )
+
+
+def preflight_sync(cfg: Config, git: GitRunner) -> None:
+    validate_vault(cfg, git)
+    branch = git.run(["symbolic-ref", "--quiet", "--short", "HEAD"], read_only=True)
+    if branch.returncode != 0:
+        short = short_sha(git, "HEAD")
+        raise SyncFailure(
+            EXIT_REPO,
+            "detached_head",
+            f"HEAD is detached at {short}; check out {cfg.branch} first: "
+            f"{manual_git_prefix(cfg)} checkout {cfg.branch}",
+        )
+    current = branch.stdout.strip()
+    if current != cfg.branch:
+        raise SyncFailure(
+            EXIT_REPO,
+            "wrong_branch",
+            f"Current branch is '{current}' but the sync branch is '{cfg.branch}'; "
+            f"check out '{cfg.branch}' first or pass --branch '{current}'.",
+        )
+    ops = in_progress_operations(git)
+    if ops:
+        raise SyncFailure(
+            EXIT_REPO,
+            "operation_in_progress",
+            f"Unfinished Git operation detected ({', '.join(ops)}); finish or abort it "
+            f"manually, then rerun sync-obsidian.",
+        )
+    if not cfg.effective_url:
+        raise SyncFailure(
+            EXIT_REPO,
+            "no_remote",
+            f"Remote '{cfg.remote}' is not configured in {cfg.vault_real} "
+            "(or pass --remote-url).",
+        )
+
+
+def manual_git_prefix(cfg: Config) -> str:
+    vault = shlex.quote(cfg.vault_real)
+    return f"git -c safe.directory={vault} -C {vault}"
+
+
+def classify_remote_failure(stderr: str) -> Optional[str]:
+    text = (stderr or "").lower()
+    if any(token in text for token in AUTH_PATTERNS):
+        return "auth"
+    if any(token in text for token in NETWORK_PATTERNS):
+        return "network"
+    return None
+
+
+def remote_failure(
+    kind: Optional[str], url: Optional[str], action: str, stderr: str
+) -> SyncFailure:
+    shown = redact_url(url)
+    details = sanitize_text(stderr)
+    if kind == "auth":
+        return SyncFailure(
+            EXIT_NETWORK,
+            "auth",
+            f"Git authentication failed while {action} {shown}. Check `gh auth status` "
+            "or the configured Git credentials, then retry.",
+            details=details,
+        )
+    if kind == "network":
+        return SyncFailure(
+            EXIT_NETWORK,
+            "network",
+            f"Network error while {action} {shown}. Check connectivity (and proxy "
+            "settings if needed), then retry.",
+            details=details,
+        )
+    return SyncFailure(
+        EXIT_NETWORK,
+        "remote",
+        f"Git remote operation failed while {action} {shown}.",
+        details=details,
+    )
+
+
+def ensure_upstream_config(cfg: Config, git: GitRunner) -> None:
+    """Record branch.<name>.remote/merge after a successful push (like push -u)."""
+    remote_proc = git.run(
+        ["config", "--get", f"branch.{cfg.branch}.remote"], read_only=True
+    )
+    merge_proc = git.run(
+        ["config", "--get", f"branch.{cfg.branch}.merge"], read_only=True
+    )
+    if remote_proc.stdout.strip() != cfg.remote:
+        git.run(["config", f"branch.{cfg.branch}.remote", cfg.remote])
+    if merge_proc.stdout.strip() != f"refs/heads/{cfg.branch}":
+        git.run(["config", f"branch.{cfg.branch}.merge", f"refs/heads/{cfg.branch}"])
+
+
+def is_non_fast_forward(text: str) -> bool:
+    lowered = (text or "").lower()
+    for token in (
+        "non-fast-forward",
+        "fetch first",
+        "cannot lock ref",
+        "failed to update ref",
+        "stale info",
+        "but expected",
+    ):
+        if token in lowered:
+            return True
+    return "[rejected]" in lowered and "behind" in lowered
+
+
+def fetch_remote(cfg: Config, git: GitRunner) -> Dict[str, Any]:
+    ref = tracking_ref(cfg)
+    fetch = git.run(
+        ["fetch", cfg.effective_url, f"+refs/heads/{cfg.branch}:{ref}"],
+    )
+    if fetch.returncode == 0:
+        return {
+            "remote_branch_exists": True,
+            "remote_tip": get_sha(git, ref),
+        }
+    # A missing branch on the remote is a normal first-push case, not a network error.
+    ls = git.run(["ls-remote", cfg.effective_url, f"refs/heads/{cfg.branch}"])
+    if ls.returncode == 0:
+        if not ls.stdout.strip():
+            return {"remote_branch_exists": False, "remote_tip": None}
+        kind = classify_remote_failure(ls.stderr or fetch.stderr)
+        raise remote_failure(
+            kind,
+            cfg.effective_url,
+            f"fetching {cfg.remote}/{cfg.branch} from",
+            ls.stderr or fetch.stderr,
+        )
+    kind = classify_remote_failure(ls.stderr or fetch.stderr)
+    raise remote_failure(
+        kind,
+        cfg.effective_url,
+        f"fetching {cfg.remote}/{cfg.branch} from",
+        ls.stderr or fetch.stderr,
+    )
+
+
+def handle_integration_failure(
+    cfg: Config, git: GitRunner, op: str, proc: subprocess.CompletedProcess
+) -> None:
+    git_dir = git_dir_path(git)
+    files_proc = git.run(
+        ["diff", "--name-only", "--diff-filter=U"], read_only=True
+    )
+    files = [
+        line.strip() for line in files_proc.stdout.splitlines() if line.strip()
+    ]
+    markers = in_progress_operations(git)
+    if not markers:
+        raise SyncFailure(
+            EXIT_ERROR,
+            "git_error",
+            f"git {op} failed before any conflict state was recorded.",
+            details=git_error(proc),
+        )
+    abort_args = ["rebase", "--abort"] if op == "rebase" else ["merge", "--abort"]
+    abort = git.run(abort_args)
+    if abort.returncode != 0:
+        raise SyncFailure(
+            EXIT_ERROR,
+            "abort_failed",
+            f"git {op} failed and `git {op} --abort` also failed; manual recovery is "
+            f"required in {cfg.vault_real}.",
+            details=sanitize_text(git_error(proc) + "\n" + git_error(abort)),
+            files=files,
+        )
+    leftover = in_progress_operations(git)
+    if leftover:
+        raise SyncFailure(
+            EXIT_ERROR,
+            "abort_failed",
+            f"`git {op} --abort` did not clear Git operation state "
+            f"({', '.join(leftover)}); manual recovery is required in {cfg.vault_real}.",
+            files=files,
+        )
+    url = redact_url(cfg.effective_url)
+    prefix = manual_git_prefix(cfg)
+    if op == "rebase":
+        verb = "rebasing local commits onto"
+        hint = (
+            "Resolve manually, then rerun sync-obsidian:\n"
+            f"  {prefix} pull --rebase {url} {cfg.branch}\n"
+            "  # resolve conflicts, run `git add <files>` and `git rebase --continue`"
+        )
+    else:
+        verb = "merging"
+        hint = (
+            "Resolve manually, then rerun sync-obsidian:\n"
+            f"  {prefix} pull --no-rebase {url} {cfg.branch}\n"
+            "  # resolve conflicts, run `git add <files>` and `git commit`"
+        )
+    if files:
+        file_list = "\n".join(f"  - {path}" for path in files)
+    else:
+        file_list = "  (unmerged files could not be listed)"
+    message = (
+        f"Conflicting changes while {verb} {cfg.remote}/{cfg.branch}; "
+        f"the {op} was aborted and local commits are intact.\n"
+        f"Conflicting files:\n{file_list}\n{hint}"
+    )
+    raise SyncFailure(
+        EXIT_CONFLICT, "conflict", message, files=files, hint=hint
+    )
+
+
+def integrate(cfg: Config, git: GitRunner, fetch_info: Dict[str, Any]) -> Dict[str, Any]:
+    if not fetch_info["remote_branch_exists"]:
+        return {
+            "strategy": cfg.strategy,
+            "action": "none",
+            "ahead_before": None,
+            "behind_before": None,
+        }
+    ref = tracking_ref(cfg)
+    if not ref_exists(git, ref):
+        return {
+            "strategy": cfg.strategy,
+            "action": "none",
+            "ahead_before": None,
+            "behind_before": None,
+        }
+    ahead, behind = ahead_behind(git, ref)
+    if behind == 0:
+        return {
+            "strategy": cfg.strategy,
+            "action": "none",
+            "ahead_before": ahead,
+            "behind_before": 0,
+        }
+    if cfg.strategy == "rebase":
+        proc = git.run(["rebase", ref])
+        if proc.returncode != 0:
+            handle_integration_failure(cfg, git, "rebase", proc)
+        action = "fast-forward" if ahead == 0 else "rebase"
+    else:
+        if ahead == 0:
+            proc = git.run(["merge", "--ff-only", ref])
+        else:
+            ensure_identity(git)
+            proc = git.run(["merge", "--no-edit", ref])
+        if proc.returncode != 0:
+            handle_integration_failure(cfg, git, "merge", proc)
+        action = "fast-forward" if ahead == 0 else "merge"
+    return {
+        "strategy": cfg.strategy,
+        "action": action,
+        "ahead_before": ahead,
+        "behind_before": behind,
+    }
+
+
+def remote_block(cfg: Config) -> Dict[str, Any]:
+    return {
+        "name": cfg.remote,
+        "configured_url": redact_url(cfg.configured_url),
+        "effective_url": redact_url(cfg.effective_url),
+        "transport": describe_transport(cfg),
+    }
+
+
+def head_block(git: GitRunner) -> Dict[str, Any]:
+    return {
+        "sha": get_sha(git, "HEAD"),
+        "short": short_sha(git, "HEAD"),
+        "subject": commit_subject(git),
+    }
+
+
+def tracking_block(cfg: Config, git: GitRunner) -> Dict[str, Any]:
+    ref = tracking_ref(cfg)
+    exists = ref_exists(git, ref)
+    ahead: Optional[int] = None
+    behind: Optional[int] = None
+    if exists:
+        ahead, behind = ahead_behind(git, ref)
+    return {
+        "ref": ref,
+        "exists": exists,
+        "ahead": ahead,
+        "behind": behind,
+        "note": "ahead/behind are relative to the last fetched tracking ref",
+    }
+
+
+def status_report(cfg: Config, git: GitRunner) -> Tuple[Dict[str, Any], List[str]]:
+    """Build the local status result, human lines, and problem messages."""
+    validate_vault(cfg, git)
+    head = head_block(git)
+    branch_proc = git.run(["symbolic-ref", "--quiet", "--short", "HEAD"], read_only=True)
+    current_branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
+    ops = in_progress_operations(git)
+    changes = worktree_changes(git)
+    tracking = tracking_block(cfg, git)
+    held, lock_file = lock_status(cfg)
+
+    problems: List[str] = []
+    if current_branch is None:
+        problems.append(
+            f"HEAD is detached at {head['short']}; check out {cfg.branch} first: "
+            f"{manual_git_prefix(cfg)} checkout {cfg.branch}"
+        )
+    elif current_branch != cfg.branch:
+        problems.append(
+            f"Current branch is '{current_branch}' but the sync branch is '{cfg.branch}'."
+        )
+    if ops:
+        problems.append(
+            f"Unfinished Git operation detected ({', '.join(ops)}); finish or abort it manually."
+        )
+    if not cfg.configured_url and not cfg.remote_url:
+        problems.append(f"Remote '{cfg.remote}' is not configured.")
+
+    branch_label = current_branch if current_branch else f"(detached at {head['short']})"
+    lines = [
+        f"Vault:         {cfg.vault_real}",
+        f"Branch:        {branch_label}",
+        f"HEAD:          {head['short']} {head['subject']}".rstrip(),
+    ]
+    if tracking["exists"]:
+        track_text = (
+            f"{cfg.remote}/{cfg.branch} (tracking ref: ahead {tracking['ahead']}, "
+            f"behind {tracking['behind']}; as of last fetch)"
+        )
+    else:
+        track_text = f"{cfg.remote}/{cfg.branch} (not fetched yet)"
+    lines.append(f"Tracking:      {track_text}")
+    if changes:
+        lines.append(f"Work tree:     {len(changes)} change(s)")
+        for path in changes:
+            lines.append(f"               {path}")
+    else:
+        lines.append("Work tree:     clean")
+    lines.append(f"In progress:   {', '.join(ops) if ops else 'none'}")
+    lines.append(
+        f"Remote:        {cfg.remote} -> {redact_url(cfg.configured_url) if cfg.configured_url else '(not configured)'}"
+    )
+    lines.append(
+        f"Sync URL:      {redact_url(cfg.effective_url) if cfg.effective_url else '(none)'} "
+        f"({describe_transport(cfg)})"
+    )
+    if held is True:
+        lines.append(f"Lock:          held by another process ({lock_file})")
+    elif held is False:
+        lines.append("Lock:          free")
+    else:
+        lines.append(f"Lock:          unknown ({lock_file})")
+    for problem in problems:
+        lines.append(f"Problem:       {problem}")
+
+    result: Dict[str, Any] = {
+        "ok": not problems,
+        "mode": "status",
+        "exit_code": EXIT_OK if not problems else EXIT_REPO,
+        "vault": cfg.vault_real,
+        "branch": cfg.branch,
+        "current_branch": current_branch,
+        "head": head,
+        "tracking": tracking,
+        "worktree": {"clean": not changes, "changes": changes},
+        "in_progress": ops,
+        "remote": {
+            **remote_block(cfg),
+            "tip": None,
+            "branch_exists": None,
+        },
+        "lock": {"path": lock_file, "held": held},
+    }
+    if problems:
+        result["error"] = {
+            "kind": "repository",
+            "message": "; ".join(problems),
+            "problems": problems,
+        }
+    return result, lines
+
+
+def run_status(cfg: Config, git: GitRunner) -> Dict[str, Any]:
+    result, lines = status_report(cfg, git)
+    for line in lines:
+        emit(cfg, line)
+    return result
+
+
+def run_dry_run(cfg: Config, git: GitRunner) -> Dict[str, Any]:
+    preflight_sync(cfg, git)
+    head = head_block(git)
+    changes = worktree_changes(git)
+    tracking = tracking_block(cfg, git)
+    held, lock_file = lock_status(cfg)
+
+    remote = git.run(["ls-remote", cfg.effective_url, f"refs/heads/{cfg.branch}"])
+    if remote.returncode != 0:
+        kind = classify_remote_failure(remote.stderr)
+        raise remote_failure(
+            kind,
+            cfg.effective_url,
+            f"checking {cfg.remote}/{cfg.branch} on",
+            remote.stderr,
+        )
+    lines_out = [line for line in remote.stdout.splitlines() if line.strip()]
+    remote_tip: Optional[str] = None
+    if lines_out:
+        remote_tip = lines_out[0].split()[0]
+
+    dirty = bool(changes)
+    commit_message = (
+        cfg.message if cfg.message is not None else default_commit_message()
+    )
+
+    remote_state = "missing"
+    integrate_needed = False
+    ahead_known: Optional[int] = None
+    if remote_tip is not None:
+        if remote_tip == head["sha"]:
+            remote_state = "same"
+        else:
+            has_object = (
+                git.run(
+                    ["cat-file", "-e", f"{remote_tip}^{{commit}}"], read_only=True
+                ).returncode
+                == 0
+            )
+            if not has_object:
+                remote_state = "unfetched"
+                integrate_needed = True
+            else:
+                ancestor = git.run(
+                    ["merge-base", "--is-ancestor", remote_tip, "HEAD"],
+                    read_only=True,
+                )
+                if ancestor.returncode == 0:
+                    remote_state = "ahead"
+                    ahead_known = count_range(git, f"{remote_tip}..HEAD")
+                else:
+                    remote_state = "behind_or_diverged"
+                    integrate_needed = True
+
+    actions: List[str] = []
+    if dirty:
+        actions.append(
+            f'stage and commit {len(changes)} change(s) with message "{commit_message}"'
+        )
+    if remote_tip is None:
+        actions.append(
+            f"create remote branch {cfg.remote}/{cfg.branch} on first push"
+        )
+    elif integrate_needed:
+        actions.append(
+            f"fetch {cfg.remote}/{cfg.branch} and integrate with {cfg.strategy}"
+        )
+    elif remote_state == "ahead":
+        actions.append(
+            f"fetch {cfg.remote}/{cfg.branch} (local is ahead by {ahead_known} commit(s))"
+        )
+
+    if cfg.no_push:
+        would_push: Optional[bool] = False
+        if dirty or (remote_tip is not None and remote_tip != head["sha"]) or remote_tip is None:
+            actions.append("skip push (--no-push)")
+    elif remote_tip is None:
+        would_push = True
+        actions.append(f"push branch {cfg.branch} to create {cfg.remote}/{cfg.branch}")
+    elif remote_state == "same":
+        would_push = dirty
+        if dirty:
+            actions.append(f"push 1 commit(s) to {cfg.remote}/{cfg.branch}")
+    elif remote_state == "ahead":
+        would_push = True
+        total = (ahead_known or 0) + (1 if dirty else 0)
+        actions.append(f"push {total} commit(s) to {cfg.remote}/{cfg.branch}")
+    elif dirty:
+        would_push = True
+        actions.append(
+            f"push the new commit and any remaining local commits to {cfg.remote}/{cfg.branch}"
+        )
+    else:
+        would_push = None
+        actions.append(
+            f"push local commits to {cfg.remote}/{cfg.branch} if any remain after integration"
+        )
+
+    if not actions:
+        actions.append("nothing to do")
+
+    if remote_tip is None:
+        remote_tip_text = "(branch not found on remote)"
+    else:
+        remote_tip_text = f"{remote_tip[:7]} ({cfg.remote}/{cfg.branch})"
+
+    lines = [
+        f"Vault:         {cfg.vault_real}",
+        f"Branch:        {cfg.branch}",
+        f"HEAD:          {head['short']} {head['subject']}".rstrip(),
+        f"Tracking:      {cfg.remote}/{cfg.branch} (ahead {tracking['ahead'] if tracking['exists'] else '?'}, "
+        f"behind {tracking['behind'] if tracking['exists'] else '?'}; as of last fetch)",
+        f"Work tree:     {str(len(changes)) + ' change(s)' if changes else 'clean'}",
+        f"Remote:        {cfg.remote} -> {redact_url(cfg.configured_url)}",
+        f"Sync URL:      {redact_url(cfg.effective_url)} ({describe_transport(cfg)})",
+        f"Remote tip:    {remote_tip_text}",
+        f"Lock:          {'held by another process' if held is True else 'free' if held is False else 'unknown'}",
+        "Plan:",
+    ]
+    for action in actions:
+        lines.append(f"  - {action}")
+    lines.append("Dry run: no changes were made.")
+
+    for line in lines:
+        emit(cfg, line)
+
+    return {
+        "ok": True,
+        "mode": "dry_run",
+        "exit_code": EXIT_OK,
+        "vault": cfg.vault_real,
+        "branch": cfg.branch,
+        "head": head,
+        "tracking": tracking,
+        "worktree": {"clean": not changes, "changes": changes},
+        "in_progress": [],
+        "remote": {
+            **remote_block(cfg),
+            "tip": remote_tip,
+            "branch_exists": remote_tip is not None,
+            "relation": remote_state,
+        },
+        "lock": {"path": lock_file, "held": held},
+        "plan": {
+            "would_commit": dirty,
+            "commit_message": commit_message if dirty else None,
+            "would_integrate": integrate_needed,
+            "strategy": cfg.strategy,
+            "would_push": would_push,
+            "push_disabled": cfg.no_push,
+            "actions": actions,
+        },
+    }
+
+
+def run_sync(cfg: Config, git: GitRunner) -> Dict[str, Any]:
+    preflight_sync(cfg, git)
+    lock_fd, _lock_file = acquire_lock(cfg)
+    try:
+        # Another process may have changed the repository before we got the lock.
+        preflight_sync(cfg, git)
+        emit(cfg, f"Syncing {cfg.vault_real} (branch {cfg.branch})")
+
+        stage = git.run(["add", "-A", "--", "."])
+        if stage.returncode != 0:
+            raise SyncFailure(
+                EXIT_ERROR,
+                "stage_failed",
+                "git add failed; the working tree could not be staged.",
+                details=git_error(stage),
+            )
+        staged = git.run(["diff", "--cached", "--quiet"], read_only=True)
+        if staged.returncode not in (0, 1):
+            raise SyncFailure(
+                EXIT_ERROR,
+                "git_error",
+                "git diff --cached failed while checking staged changes.",
+                details=git_error(staged),
+            )
+        committed: Dict[str, Any]
+        if staged.returncode == 1:
+            ensure_identity(git)
+            message = (
+                cfg.message if cfg.message is not None else default_commit_message()
+            )
+            commit = git.run(["commit", "-m", message])
+            if commit.returncode != 0:
+                raise SyncFailure(
+                    EXIT_ERROR,
+                    "commit_failed",
+                    "git commit failed; staged changes remain in the vault.",
+                    details=git_error(commit),
+                )
+            short = short_sha(git, "HEAD")
+            emit(cfg, f"Created commit {short}: {message}")
+            committed = {
+                "created": True,
+                "sha": get_sha(git, "HEAD"),
+                "message": message,
+            }
+        else:
+            emit(cfg, "No working tree changes to commit.")
+            committed = {"created": False, "sha": None, "message": None}
+
+        fetch_info: Dict[str, Any] = {}
+        integration: Dict[str, Any] = {}
+        pushed: Dict[str, Any] = {}
+        for attempt in range(2):
+            fetch_info = fetch_remote(cfg, git)
+            if fetch_info["remote_branch_exists"]:
+                emit(
+                    cfg,
+                    f"Fetched {cfg.remote}/{cfg.branch} "
+                    f"({short_sha(git, fetch_info['remote_tip'])})",
+                )
+            else:
+                emit(
+                    cfg,
+                    f"Remote branch {cfg.remote}/{cfg.branch} does not exist yet; "
+                    "skipping fetch and integration.",
+                )
+            integration = integrate(cfg, git, fetch_info)
+            if integration["action"] == "fast-forward":
+                emit(cfg, f"Fast-forwarded to {cfg.remote}/{cfg.branch}.")
+            elif integration["action"] == "rebase":
+                emit(
+                    cfg,
+                    f"Rebased {integration['ahead_before']} local commit(s) onto "
+                    f"{cfg.remote}/{cfg.branch}.",
+                )
+            elif integration["action"] == "merge":
+                emit(cfg, f"Merged {cfg.remote}/{cfg.branch} into {cfg.branch}.")
+            elif fetch_info["remote_branch_exists"]:
+                emit(cfg, f"Already up to date with {cfg.remote}/{cfg.branch}.")
+
+            head_sha = get_sha(git, "HEAD")
+            if fetch_info["remote_branch_exists"]:
+                push_count = count_range(git, f"{fetch_info['remote_tip']}..HEAD")
+            else:
+                push_count = count_range(git, "HEAD")
+
+            if cfg.no_push:
+                if push_count:
+                    emit(
+                        cfg,
+                        f"Push skipped (--no-push); {push_count} local commit(s) not pushed.",
+                    )
+                else:
+                    emit(cfg, "Push skipped (--no-push).")
+                pushed = {
+                    "pushed": False,
+                    "commits": 0,
+                    "unpushed_commits": push_count,
+                    "reason": "no_push",
+                }
+                break
+            if push_count == 0:
+                emit(cfg, "Nothing to push.")
+                pushed = {"pushed": False, "commits": 0, "reason": "up_to_date"}
+                break
+            push = git.run(
+                [
+                    "push",
+                    cfg.effective_url,
+                    f"HEAD:refs/heads/{cfg.branch}",
+                ]
+            )
+            if push.returncode == 0:
+                git.run(["update-ref", tracking_ref(cfg), head_sha])
+                ensure_upstream_config(cfg, git)
+                if fetch_info["remote_branch_exists"]:
+                    emit(cfg, f"Pushed {push_count} commit(s) to {cfg.remote}/{cfg.branch}.")
+                else:
+                    emit(cfg, f"Pushed new branch {cfg.remote}/{cfg.branch} ({push_count} commit(s)).")
+                pushed = {"pushed": True, "commits": push_count, "reason": None}
+                break
+            push_err = git_error(push)
+            if is_non_fast_forward(push_err) and attempt == 0:
+                emit(
+                    cfg,
+                    "Push rejected because the remote advanced; re-fetching and retrying once.",
+                )
+                continue
+            if is_non_fast_forward(push_err):
+                raise SyncFailure(
+                    EXIT_ERROR,
+                    "push_rejected",
+                    "Push was rejected again because the remote advanced; retry sync-obsidian.",
+                    details=push_err,
+                )
+            kind = classify_remote_failure(push_err)
+            if kind in ("auth", "network"):
+                raise remote_failure(kind, cfg.effective_url, "pushing to", push_err)
+            raise SyncFailure(
+                EXIT_ERROR,
+                "push_failed",
+                "git push failed.",
+                details=push_err,
+            )
+
+        emit(cfg, "Sync complete.")
+        result: Dict[str, Any] = {
+            "ok": True,
+            "mode": "sync",
+            "exit_code": EXIT_OK,
+            "vault": cfg.vault_real,
+            "branch": cfg.branch,
+            "head": head_block(git),
+            "remote": remote_block(cfg),
+            "committed": committed,
+            "fetch": {
+                "remote_branch_exists": fetch_info.get("remote_branch_exists"),
+                "remote_tip": fetch_info.get("remote_tip"),
+            },
+            "integration": integration,
+            "pushed": pushed,
+        }
+        return result
+    finally:
+        release_lock(lock_fd)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sync-obsidian",
+        description=(
+            "Sync an Obsidian vault Git repository with its remote.\n\n"
+            "Stages all changes, commits when something changed, fetches and integrates\n"
+            "remote work (rebase by default), then pushes. The vault's .git/config is\n"
+            "not modified: Git runs with a per-command safe.directory entry, and GitHub\n"
+            "SSH remotes are accessed over HTTPS via the authenticated `gh` CLI."
+        ),
+        epilog=(
+            "Exit codes:\n"
+            "  0  synced, already up to date, or status/dry-run completed\n"
+            "  1  unexpected Git or system error\n"
+            "  2  invalid command-line usage\n"
+            "  3  merge/rebase conflict (aborted; local commits kept)\n"
+            "  4  another sync is already running for this vault\n"
+            "  5  network or authentication error\n"
+            "  6  repository problem (vault missing, not a Git repo, detached\n"
+            "     HEAD, wrong branch, unfinished operation, missing remote)\n\n"
+            "Environment:\n"
+            "  OBSIDIAN_VAULT_DIR    default vault path (overridden by --vault)\n"
+            "  OBSIDIAN_SYNC_BRANCH  default branch (overridden by --branch)\n"
+            "  OBSIDIAN_SYNC_REMOTE  default remote name (overridden by --remote)\n\n"
+            "Examples:\n"
+            "  sync-obsidian                       sync the default vault\n"
+            "  sync-obsidian --status              show local state only\n"
+            "  sync-obsidian --dry-run             show what a sync would do\n"
+            "  sync-obsidian --no-push             commit and integrate, skip push\n"
+            "  sync-obsidian --vault ~/Notes -m 'Update notes'\n"
+            "  sync-obsidian --strategy merge --json\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--vault",
+        metavar="PATH",
+        help=f"vault Git repository (default: $OBSIDIAN_VAULT_DIR or {DEFAULT_VAULT})",
+    )
+    parser.add_argument(
+        "--branch",
+        metavar="NAME",
+        help=f"branch to sync; must be checked out (default: $OBSIDIAN_SYNC_BRANCH or {DEFAULT_BRANCH})",
+    )
+    parser.add_argument(
+        "--remote",
+        metavar="NAME",
+        help=f"Git remote name (default: $OBSIDIAN_SYNC_REMOTE or {DEFAULT_REMOTE})",
+    )
+    parser.add_argument(
+        "--remote-url",
+        metavar="URL",
+        help="override the remote URL for this run only; repository config is unchanged",
+    )
+    parser.add_argument(
+        "-m",
+        "--message",
+        metavar="TEXT",
+        help="commit message (default: '📱 mobile sync: YYYY-MM-DD HH:MM:SS')",
+    )
+    parser.add_argument(
+        "--strategy",
+        choices=("rebase", "merge"),
+        default="rebase",
+        help="how to integrate fetched remote commits (default: rebase)",
+    )
+    parser.add_argument(
+        "--no-push",
+        action="store_true",
+        help="commit and integrate remote changes, but do not push",
+    )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the sync plan after a read-only remote check; write nothing",
+    )
+    mode_group.add_argument(
+        "--status",
+        action="store_true",
+        help="print local repository state; no network access and no writes",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print a single JSON result object to stdout (progress output is suppressed)",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="print each Git command to stderr before running it (URLs redacted)",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"sync-obsidian {VERSION}",
+    )
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.message is not None and not args.message.strip():
+        parser.error("--message must not be empty")
+    if args.remote_url is not None and not args.remote_url.strip():
+        parser.error("--remote-url must not be empty")
+
+    env_vault = os.environ.get("OBSIDIAN_VAULT_DIR", "").strip()
+    env_branch = os.environ.get("OBSIDIAN_SYNC_BRANCH", "").strip()
+    env_remote = os.environ.get("OBSIDIAN_SYNC_REMOTE", "").strip()
+
+    vault = args.vault if args.vault is not None else (env_vault or DEFAULT_VAULT)
+    if not vault.strip():
+        parser.error("--vault must not be empty")
+    branch = args.branch if args.branch is not None else (env_branch or DEFAULT_BRANCH)
+    remote = args.remote if args.remote is not None else (env_remote or DEFAULT_REMOTE)
+    validate_branch_name(parser, branch)
+    validate_remote_name(parser, remote)
+
+    cfg = Config()
+    cfg.vault = os.path.abspath(os.path.expanduser(vault))
+    cfg.vault_real = os.path.realpath(cfg.vault)
+    cfg.branch = branch
+    cfg.remote = remote
+    cfg.remote_url = args.remote_url.strip() if args.remote_url else None
+    cfg.strategy = args.strategy
+    cfg.message = args.message
+    cfg.no_push = args.no_push
+    cfg.dry_run = args.dry_run
+    cfg.status = args.status
+    cfg.json = args.json
+    cfg.verbose = args.verbose
+
+    base_result: Dict[str, Any] = {
+        "ok": False,
+        "mode": cfg.mode,
+        "vault": cfg.vault_real,
+        "branch": cfg.branch,
+    }
+
+    try:
+        if not os.path.isdir(cfg.vault_real):
+            raise SyncFailure(
+                EXIT_REPO,
+                "vault_missing",
+                f"Vault directory does not exist: {cfg.vault_real}",
+            )
+        bootstrap = GitRunner(cfg, enable_overrides=False)
+        validate_vault(cfg, bootstrap)
+        configured = bootstrap.run(
+            ["config", "--get", f"remote.{cfg.remote}.url"], read_only=True
+        )
+        cfg.configured_url = (
+            configured.stdout.strip() if configured.returncode == 0 else None
+        ) or None
+        if cfg.remote_url:
+            cfg.effective_url = cfg.remote_url
+        elif cfg.configured_url:
+            cfg.effective_url = derive_effective_url(cfg.configured_url)
+        else:
+            cfg.effective_url = None
+        cfg.auth_helper = bool(
+            cfg.effective_url
+            and GITHUB_HTTPS_RE.match(cfg.effective_url)
+            and shutil.which("gh")
+        )
+        base_result["remote"] = remote_block(cfg)
+        git = GitRunner(cfg)
+
+        if cfg.status:
+            result = run_status(cfg, git)
+            if cfg.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            return result["exit_code"]
+
+        if cfg.dry_run:
+            result = run_dry_run(cfg, git)
+        else:
+            result = run_sync(cfg, git)
+        if cfg.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        return result.get("exit_code", EXIT_OK)
+    except SyncFailure as failure:
+        result = dict(base_result)
+        result["ok"] = False
+        result["exit_code"] = failure.exit_code
+        result["error"] = failure.to_dict()
+        if cfg.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(f"sync-obsidian: error: {failure.message}", file=sys.stderr)
+            if failure.files:
+                print("Conflicting files:", file=sys.stderr)
+                for path in failure.files:
+                    print(f"  - {path}", file=sys.stderr)
+            if failure.details:
+                print(failure.details, file=sys.stderr)
+        return failure.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -22,7 +22,7 @@ for f in "$SRC"/bin/*; do
 done
 
 # --help for every entry (safe equivalent usage where --help is unsupported)
-for t in rsh rshc wsh sess ssh-unlock sudo-run session-search och mcpctl oc-update dsh-update oc-pair module-new dsh-pair net-verify; do
+for t in rsh rshc wsh sess ssh-unlock sudo-run session-search och mcpctl oc-update dsh-update oc-pair module-new dsh-pair net-verify sync-obsidian; do
     out=$("$BIN/$t" --help 2>&1); rc=$?
     first=$(printf '%s' "$out" | sed -n '1p')
     [ "$rc" -eq 0 ] && [ -n "$first" ] && ok "$t --help: $first" || bad "$t --help rc=$rc first=$first"
@@ -104,6 +104,15 @@ if [ "$rc" -eq 0 ]; then
     ok "dsh-pair regression (help/conflicts/proxy/timeout/links)"
 else
     bad "dsh-pair regression rc=$rc"
+    printf '%s\n' "$out"
+fi
+
+# sync-obsidian regression (temp repos + local bare remote only; no network/real vault)
+out=$("$SRC/tests/sync-obsidian.sh" "$SRC/bin/sync-obsidian" 2>&1); rc=$?
+if [ "$rc" -eq 0 ]; then
+    ok "sync-obsidian regression (127 assertions)"
+else
+    bad "sync-obsidian regression rc=$rc"
     printf '%s\n' "$out"
 fi
 
