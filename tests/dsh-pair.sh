@@ -228,11 +228,12 @@ out=$(env PATH="$STUB_ALL" XDG_RUNTIME_DIR="$WORK" \
   "$TARGET" --local --mask 2>"$ERR"); rc=$?
 if [ "$rc" -eq 0 ] \
   && printf '%s' "$out" | grep -q 'DeepSeek Harness WebUI (test-host:3080)' \
-  && printf '%s' "$out" | grep -q 'listening: 127.0.0.1:3080 192.168.1.100:3080 \[::\]:3080' \
+  && printf '%s' "$out" | grep -q '^listening: 127.0.0.1:3080 192.168.1.100:3080 \[::\]:3080$' \
   && printf '%s' "$out" | grep -qF "http://localhost:3080/?token=${FAKE_TOKEN:0:4}…${FAKE_TOKEN: -4}" \
   && ! printf '%s' "$out" | grep -q "$FAKE_TOKEN" \
   && [ "$(printf '%s\n' "$out" | grep -c 'http://')" -eq 1 ] \
-  && ! printf '%s' "$out" | grep -qE '🏠|🌍|📶|💻|⚠|✓|→' \
+  && printf '%s' "$out" | grep -q '💻 localhost' \
+  && ! printf '%s' "$out" | grep -q '^  ' \
   && grep -q '^--user is-active --quiet dsh-web$' "$LOG_SC" \
   && grep -q '^--user show -p InvocationID --value dsh-web$' "$LOG_SC" \
   && grep -q '_SYSTEMD_INVOCATION_ID=inv-test' "$LOG_J" \
@@ -260,11 +261,15 @@ fi
 out=$(env PATH="$STUB_ALL" XDG_RUNTIME_DIR="$WORK" \
   STUB_JOURNAL_TOKEN="$FAKE_TOKEN" "$TARGET" 2>"$WORK/default.err"); rc=$?
 if [ "$rc" -eq 0 ] \
+  && printf '%s' "$out" | grep -q '^DeepSeek Harness WebUI (test-host:3080)$' \
   && printf '%s' "$out" | grep -q 'http://localhost:3080/?token='"$FAKE_TOKEN" \
-  && printf '%s' "$out" | grep -q 'wlan0' \
+  && printf '%s' "$out" | grep -q '^💻 localhost  ' \
+  && printf '%s' "$out" | grep -q '^🏠 LAN IPv4 (wlan0)  ' \
+  && printf '%s' "$out" | grep -q '^🌍 Public IPv6 (wlan0)  ' \
   && printf '%s' "$out" | grep -q 'http://192.168.1.100:3080/?token='"$FAKE_TOKEN" \
   && printf '%s' "$out" | grep -q 'http://\[2001:db8::5\]:3080/?token='"$FAKE_TOKEN" \
   && ! printf '%s' "$out" | grep -qE 'Meta|docker0|198\.18\.' \
+  && ! printf '%s' "$out" | grep -q '^  ' \
   && printf '%s' "$out" | grep -q 'The token changes on every dsh-web restart'; then
   ok "default mode prints verified localhost + interface links"
 else

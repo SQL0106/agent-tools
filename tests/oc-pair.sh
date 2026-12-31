@@ -160,14 +160,14 @@ out=$(env PATH="$STUB_ALL" STUB_OC_LOG="$LOG_OC" STUB_CURL_LOG="$LOG_CURL" \
   "$TARGET" --local 2>"$ERR"); rc=$?
 if [ "$rc" -eq 0 ] \
   && printf '%s' "$out" | grep -q 'auth/connect/testtoken' \
-  && printf '%s' "$out" | grep -q 'opencode serve (' \
-  && printf '%s' "$out" | grep -q 'listening: \*:49374 (hostname=::)' \
-  && printf '%s' "$out" | grep -q 'LAN IPv4 (wlan0)' \
-  && printf '%s' "$out" | grep -q 'Public IPv6 (wlan0)' \
-  && printf '%s' "$out" | grep -q 'localhost' \
+  && printf '%s' "$out" | grep -q '^opencode serve (' \
+  && printf '%s' "$out" | grep -q '^listening: \*:49374 (hostname=::)$' \
+  && printf '%s' "$out" | grep -q '^💻 localhost  ' \
+  && printf '%s' "$out" | grep -q '^🏠 LAN IPv4 (wlan0)  ' \
+  && printf '%s' "$out" | grep -q '^🌍 Public IPv6 (wlan0)  ' \
   && printf '%s' "$out" | grep -q 'http://localhost:49374/auth/connect/testtoken' \
   && ! printf '%s' "$out" | grep -q 'Local' \
-  && ! printf '%s' "$out" | grep -qE '🏠|🌍|📶|💻|⚠|✓|→' \
+  && ! printf '%s' "$out" | grep -q '^  ' \
   && [ "$(printf '%s\n' "$out" | grep -c 'http://localhost:49374/auth/connect/testtoken')" -eq 1 ] \
   && ! printf '%s' "$out" | grep -q 'http://127\.0\.0\.1:49374/auth/connect/testtoken' \
   && ! grep -qE 'service (set|start|restart)' "$LOG_OC" \

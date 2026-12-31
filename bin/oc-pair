@@ -334,13 +334,13 @@ add_link() {           # $1=label $2=url
 }
 
 print_link_lines() {
-  local label width=0 w i
+  local LC_ALL=C label width=0 w i
   for label in "${LINK_LABELS[@]}"; do
     w=${#label}
     [ "$w" -gt "$width" ] && width=$w
   done
   for i in "${!LINK_LABELS[@]}"; do
-    printf '  %-*s  %s\n' "$width" "${LINK_LABELS[$i]}" "${LINK_URLS[$i]}"
+    printf '%-*s  %s\n' "$width" "${LINK_LABELS[$i]}" "${LINK_URLS[$i]}"
   done
 }
 
@@ -379,8 +379,8 @@ print_links() {
   fi
 
   addrs=$(listen_addrs "$port" | tr '\n' ' ' | sed 's/ *$//')
-  say "  opencode serve ($(hostname):$port)"
-  say "  listening: ${addrs:-none} (hostname=${ch:-unknown})"
+  say "opencode serve ($(hostname):$port)"
+  say "listening: ${addrs:-none} (hostname=${ch:-unknown})"
   if [ "$ch" = "0.0.0.0" ]; then
     warn "IPv4 only: public IPv6 links will not work; run oc-pair -y to switch to dual-stack ::"
   fi
@@ -432,22 +432,22 @@ print_links() {
     [ -n "${!v:-}" ] && found=$((found + 1))
   done
 
-  [ -n "${lh:-}" ] && add_link "localhost" "$lh"
-  [ -n "${lan4:-}" ] && add_link "LAN IPv4 (${if_lan4})" "$lan4"
-  [ -n "${lan6:-}" ] && add_link "LAN IPv6 (${if_lan6})" "$lan6"
-  [ -n "${pub6:-}" ] && add_link "Public IPv6 (${if_pub6})" "$pub6"
-  [ -n "${pub4:-}" ] && add_link "Public IPv4 (${if_pub4})" "$pub4"
-  [ -n "${ts4:-}" ]  && add_link "Tailscale IPv4 (${if_ts4})" "$ts4"
-  [ -n "${ts6:-}" ]  && add_link "Tailscale IPv6 (${if_ts6})" "$ts6"
-  [ -n "${cel4:-}" ] && add_link "Cellular IPv4 (${if_cel4})" "$cel4"
-  [ -n "${cel6:-}" ] && add_link "Cellular IPv6 (${if_cel6})" "$cel6"
+  [ -n "${lh:-}" ] && add_link "💻 localhost" "$lh"
+  [ -n "${lan4:-}" ] && add_link "🏠 LAN IPv4 (${if_lan4})" "$lan4"
+  [ -n "${lan6:-}" ] && add_link "🏠 LAN IPv6 (${if_lan6})" "$lan6"
+  [ -n "${pub6:-}" ] && add_link "🌍 Public IPv6 (${if_pub6})" "$pub6"
+  [ -n "${pub4:-}" ] && add_link "🌍 Public IPv4 (${if_pub4})" "$pub4"
+  [ -n "${ts4:-}" ]  && add_link "🔐 Tailscale IPv4 (${if_ts4})" "$ts4"
+  [ -n "${ts6:-}" ]  && add_link "🔐 Tailscale IPv6 (${if_ts6})" "$ts6"
+  [ -n "${cel4:-}" ] && add_link "📶 Cellular IPv4 (${if_cel4})" "$cel4"
+  [ -n "${cel6:-}" ] && add_link "📶 Cellular IPv6 (${if_cel6})" "$cel6"
 
   if [ "$found" -gt 0 ]; then
     say
     print_link_lines
   fi
   say
-  say "  One-time links; open within 5 minutes, rerun oc-pair after they expire."
+  say "One-time links; open within 5 minutes, rerun oc-pair after they expire."
   if [ "$found" -eq 0 ]; then
     warn "no reachable link passed verification"
     return 1

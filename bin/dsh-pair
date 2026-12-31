@@ -282,24 +282,24 @@ add_link() {           # $1=label $2=url
 }
 
 print_link_lines() {
-  local label width=0 w i
+  local LC_ALL=C label width=0 w i
   for label in "${LINK_LABELS[@]}"; do
     w=${#label}
     [ "$w" -gt "$width" ] && width=$w
   done
   for i in "${!LINK_LABELS[@]}"; do
-    printf '  %-*s  %s\n' "$width" "${LINK_LABELS[$i]}" "${LINK_URLS[$i]}"
+    printf '%-*s  %s\n' "$width" "${LINK_LABELS[$i]}" "${LINK_URLS[$i]}"
   done
 }
 
 print_links() {
-  local iface addr found=0 addrs
+  local iface addr found=0 addrs fam cat emoji
   LINK_LABELS=()
   LINK_URLS=()
 
   addrs=$(listener_list)
-  say "  DeepSeek Harness WebUI ($(hostname):${PORT})"
-  say "  listening: ${addrs:-none}"
+  say "DeepSeek Harness WebUI ($(hostname):${PORT})"
+  say "listening: ${addrs:-none}"
   if [ "$MODE" != "local" ]; then
     relay_warnings
   fi
@@ -308,7 +308,7 @@ print_links() {
   # localhost and 127.0.0.1 as different sites/storage; both address the
   # same local listener)
   if probe_host localhost; then
-    add_link "localhost" "$(url_for localhost)"
+    add_link "💻 localhost" "$(url_for localhost)"
     found=$((found + 1))
   fi
 
@@ -325,7 +325,19 @@ print_links() {
         198.18.*|198.19.*|fdfe:dcba:9876:*)      continue ;;  # mihomo TUN fake-ip
       esac
       probe_host "$addr" || continue
-      add_link "$iface" "$(url_for "$addr")"
+      fam=4
+      case "$addr" in *:*) fam=6 ;; esac
+      case "$iface" in
+        ccmni*|rmnet*|wwan*|pdp*|clat*) cat="Cellular"; emoji="📶" ;;
+        tailscale*)                     cat="Tailscale"; emoji="🔐" ;;
+        *)
+          case "$addr" in
+            10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|f[cd]*) cat="LAN"; emoji="🏠" ;;
+            100.6[4-9].*|100.[7-9][0-9].*|100.1[0-2][0-7]*) cat="Tailscale"; emoji="🔐" ;;
+            *) cat="Public"; emoji="🌍" ;;
+          esac ;;
+      esac
+      add_link "$emoji $cat IPv$fam ($iface)" "$(url_for "$addr")"
       found=$((found + 1))
     done < <(run_bounded ip -o addr show scope global 2>/dev/null | awk '{print $2, $4}')
   fi
@@ -335,7 +347,7 @@ print_links() {
     print_link_lines
   fi
   say
-  say "  The token changes on every dsh-web restart; an old token returns 401."
+  say "The token changes on every dsh-web restart; an old token returns 401."
   if [ "$found" -eq 0 ]; then
     warn "no reachable link passed verification"
     return 1

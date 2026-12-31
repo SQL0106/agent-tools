@@ -54,7 +54,8 @@ no verified link; `2` invalid or conflicting options or invalid timeout/wait val
   verified links exit `1` with a diagnostic.
 - Virtual interfaces (`Meta`, `mihomo`, `clash*`, `docker*`, `br-*`, `veth*`, `virbr*`, `lxc*`,
   `lxd*`, `podman*`, `tun*`, `tap*`, `zt*`, `wg*`) and mihomo fake-ip ranges (`198.18.*`,
-  `198.19.*`, `fdfe:dcba:9876:*`) are skipped. Links are labelled with the interface name.
+  `198.19.*`, `fdfe:dcba:9876:*`) are skipped. Links are labelled with the accurate category,
+  address family, and interface name (for example `🏠 LAN IPv4 (wlan0)`).
 - Outside `--local`, missing relay listeners produce warnings on stderr (no LAN IPv4 listener or
   no `[::]` listener). `--local` suppresses relay warnings and never starts an inactive service
   (it exits `1` with a hint instead).
@@ -63,10 +64,12 @@ no verified link; `2` invalid or conflicting options or invalid timeout/wait val
 
 ## Output style
 
-`dsh-pair` and `oc-pair` share one output style: a header `Product (host:port)` line, a
-`listening: ...` line, a blank line, plain-text aligned `label  url` rows with `localhost` first
-(no emoji), a blank line, and a closing note. Warnings and errors go to stderr as
-`warning: ...` / `error: ...`. Labels name accurate categories or interfaces.
+`dsh-pair` and `oc-pair` share one output style: an unindented header `Product (host:port)`
+line, a `listening: ...` line, a blank line, aligned `emoji label  url` rows with `localhost`
+first, a blank line, and a closing note. Warnings and errors go to stderr as
+`warning: ...` / `error: ...`. Labels name accurate categories with interface names and a
+semantic emoji: `💻 localhost`, `🏠 LAN IPv4/IPv6 (iface)`, `🌍 Public IPv4/IPv6 (iface)`,
+`🔐 Tailscale IPv4/IPv6 (iface)`, `📶 Cellular IPv4/IPv6 (iface)`.
 
 ## Tests
 

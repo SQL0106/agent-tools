@@ -45,9 +45,9 @@ Exit codes: `0` success; `1` service error, timeout, unreachable service, or no 
 - Only one loopback link is printed, using the `localhost` hostname (the same listener as
   `127.0.0.1`; browsers may treat the two names as different sites/storage), so there is no
   separate `127.0.0.1` / `Local` line.
-- Link labels combine the accurate address category with the interface name, e.g.
-  `LAN IPv4 (wlan0)`, `Public IPv6 (wlan0)`, `Cellular IPv6 (ccmni0)`, `Tailscale IPv6 (tailscale0)`,
-  and `localhost`; no emoji are used.
+- Link labels combine the accurate address category with the interface name and a semantic
+  emoji: `💻 localhost`, `🏠 LAN IPv4 (wlan0)`, `🌍 Public IPv6 (wlan0)`,
+  `📶 Cellular IPv6 (ccmni0)`, `🔐 Tailscale IPv6 (tailscale0)`.
 - `--mask` redacts the token in printed links only (`first4…last4`); reachability probes still use
   the real one-time token, and masked links cannot be used to connect.
 - `--local` leaves configuration and listeners untouched, but still calls `opencode pair`, which
@@ -58,14 +58,14 @@ Exit codes: `0` success; `1` service error, timeout, unreachable service, or no 
 - Timeout, service-set failure, or zero verified links exit non-zero with a diagnostic.
 - Warnings and progress lines use plain ASCII `warning:` / `error:` on stderr; listener warnings
   (missing IPv4/IPv6 listeners, IPv4-only hostname) do not get printed into the link table.
-- Output style is shared with `dsh-pair`: header `opencode serve (host:port)`, `listening: ...`
-  line, blank line, aligned plain-text `label  url` rows with `localhost` first, blank line, and
-  a closing note.
+- Output style is shared with `dsh-pair`: unindented header `opencode serve (host:port)`,
+  `listening: ...` line, blank line, aligned `emoji label  url` rows with `localhost` first
+  (matching the same emoji categories as `dsh-pair`), blank line, and a closing note.
 
 ## Tests
 
 `tests/oc-pair.sh` (also invoked by `tests/smoke.sh`) exercises `--help`, option conflicts,
 dependency preflight, proxy isolation, read-only `--local`, single loopback link
-(`localhost`, no `Local` duplicate), plain-text labels with interface names, `--mask`,
+(`localhost`, no `Local` duplicate), emoji labels with interface names, `--mask`,
 zero-link/token-parse failures, timeouts, `service set` failure, and `wait_up` listener checks
 using PATH stubs only; it never calls the real service or network.
