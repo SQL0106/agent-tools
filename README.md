@@ -19,6 +19,7 @@ Everything is a single-file CLI (POSIX sh / bash / Python 3 standard library) wi
 | `och` | Legacy opencode (v1) session query script (use `session-search` for new databases) | — |
 | `mcpctl` | Enable/disable Claude Code user-level MCP servers (active ↔ parked) | `mcpctl --help` |
 | `oc-update` | Update opencode itself and its plugins (npm global and standalone binary installs); `hold` keeps the current opencode version while plugins still update, `unhold` resumes updates | `oc-update --help` |
+| `dsh-update` | Update DeepSeek Harness (DSH) itself and its profile plugins; `hold` keeps the current DSH version while plugins still update, `unhold` resumes updates | `dsh-update --help` |
 | `oc-pair` | Generate local / LAN / public IPv6 pairing links for the opencode server | [docs/oc-pair.md](docs/oc-pair.md) |
 | `dsh-pair` | Pair with DeepSeek Harness WebUI: start/restart `dsh-web`, warn on missing relay listeners, print verified tokenized links | [docs/dsh-pair.md](docs/dsh-pair.md) |
 | `net-verify` | Local network configuration self-check (TUN/mihomo selector/DNS/mirror HTTP); `--quiet` works with a timer | [docs/net-verify.md](docs/net-verify.md) |
@@ -58,7 +59,7 @@ cd ~/agent-tools
 Verification:
 
 ```sh
-for t in rsh rshc wsh sess ssh-unlock sudo-run session-search och mcpctl oc-update oc-pair dsh-pair net-verify; do
+for t in rsh rshc wsh sess ssh-unlock sudo-run session-search och mcpctl oc-update dsh-update oc-pair dsh-pair net-verify; do
     command -v "$t" && readlink "$HOME/.local/bin/$t"
 done
 ```

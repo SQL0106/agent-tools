@@ -22,7 +22,7 @@ for f in "$SRC"/bin/*; do
 done
 
 # --help for every entry (safe equivalent usage where --help is unsupported)
-for t in rsh rshc wsh sess ssh-unlock sudo-run session-search och mcpctl oc-update oc-pair module-new dsh-pair net-verify; do
+for t in rsh rshc wsh sess ssh-unlock sudo-run session-search och mcpctl oc-update dsh-update oc-pair module-new dsh-pair net-verify; do
     out=$("$BIN/$t" --help 2>&1); rc=$?
     first=$(printf '%s' "$out" | sed -n '1p')
     [ "$rc" -eq 0 ] && [ -n "$first" ] && ok "$t --help: $first" || bad "$t --help rc=$rc first=$first"
@@ -77,6 +77,15 @@ if [ "$rc" -eq 0 ]; then
     ok "oc-update regression (help/hold/unhold/backup/exit codes)"
 else
     bad "oc-update regression rc=$rc"
+    printf '%s\n' "$out"
+fi
+
+# dsh-update regression (PATH stubs only; no network or real installs)
+out=$("$SRC/tests/dsh-update.sh" 2>&1); rc=$?
+if [ "$rc" -eq 0 ]; then
+    ok "dsh-update regression (help/hold/unhold/stale-dirs/exit codes)"
+else
+    bad "dsh-update regression rc=$rc"
     printf '%s\n' "$out"
 fi
 

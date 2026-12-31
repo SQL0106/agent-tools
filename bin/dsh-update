@@ -12,40 +12,176 @@
 # so nothing is version-aligned there anymore; github: dependencies (dsh-supermemory) are refreshed by
 # `dsh plugin --profile <p> update` (= pnpm update).
 #
+# `dsh-update hold` records the current active DSH version in ~/.dsh/update-hold and skips the registry
+# lookup and DSH package upgrade; profile plugin updates, profile validation, and restart logic still run.
+# `dsh-update unhold` removes the hold and resumes updates. `--force` does not bypass a hold.
+#
 # Usage:
-#   dsh-update               # update to the registry's latest
-#   dsh-update --check       # show version and planned actions, install nothing
+#   dsh-update               # update to the registry's latest (unless held)
+#   dsh-update hold          # hold the current active dsh version (~/.dsh/update-hold)
+#   dsh-update unhold        # remove the hold and resume updates
+#   dsh-update --check       # show version and planned actions, install/stop/restart nothing
 #   dsh-update --restart     # restart dsh-web.service when done
 #   dsh-update --skip-plugins
 #   dsh-update --tag next    # pick a dist-tag (next / alpha / <exact version>)
-#   dsh-update --force       # install even if the registry latest is not newer
-#   DSH_PREFIX=/path        # force the install prefix
+#   dsh-update --force       # install even if the registry latest is not newer (does not bypass hold)
+#   dsh-update -h, --help    # show full help
+#   DSH_PREFIX=/path         # force the install prefix
+#
+# Exit status: 0 success (including already up to date, held, hold/unhold, and help);
+#              1 update failure (registry, install, version check, plugins, profile validation, restart);
+#              2 invalid arguments.
 set -uo pipefail
 
 log()  { printf '\033[38;5;214m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[0;31m!!! %s\033[0m\n' "$*" >&2; }
 ok()   { printf '    %s\n' "$*"; }
 
-CHECK=0 RESTART=0 SKIP_PLUGINS=0 FORCE=0 TAG=latest WEB_WAS_ACTIVE=0
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --check | -n)   CHECK=1 ;;
-        --restart)      RESTART=1 ;;
-        --skip-plugins) SKIP_PLUGINS=1 ;;
-        --force)        FORCE=1 ;;
-        --tag)          TAG="${2:?--tag needs a value}"; shift ;;
-        -h | --help)    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-        *) warn "unknown argument: $1 (see --help)"; exit 2 ;;
+HOLD_FILE="$HOME/.dsh/update-hold"
+
+usage() {
+    cat <<EOF
+dsh-update — update DeepSeek Harness (DSH) itself and its profile plugins
+
+Usage:
+  dsh-update                 Update DSH (unless held) and profile plugins
+  dsh-update hold            Hold the current active DSH version
+  dsh-update unhold          Remove the hold and resume updates
+  dsh-update --check, -n     Show version and planned actions; install/stop/restart nothing
+  dsh-update --restart       Restart dsh-web.service when done
+  dsh-update --skip-plugins  Skip profile plugin updates
+  dsh-update --tag <t>       Pick a dist-tag (next / alpha / <exact version>; default: latest)
+  dsh-update --force         Install even if the registry latest is not newer (does not bypass a hold)
+  dsh-update -h, --help      Show this help
+
+Environment:
+  DSH_PREFIX                 Force the install prefix
+  SUDO_PASS                  sudo password, passed on stdin only (never printed)
+
+State:
+  Hold file: ~/.dsh/update-hold (records the held DSH version)
+
+Behavior:
+  - Update queries the configured npm registry, registry.npmjs.org, and
+    registry.npmmirror.com for the requested dist-tag, picks the newest valid
+    version, and installs it with npm install -g --prefix <prefix>
+    @deepseek-ai/dsh@<version>. Stale @deepseek-ai/.dsh-* temp directories are
+    removed first (using sudo when the prefix is not writable).
+  - Profile plugins in ~/.dsh/profiles/*/package.json are refreshed with
+    dsh plugin --profile <profile> update (unless --skip-plugins); each profile
+    config is then validated with dsh --profile <profile> --dump-config.
+  - hold records the current active dsh --version in ~/.dsh/update-hold. While
+    held, registry lookup and the DSH package update are skipped; profile plugin
+    updates, profile validation, and --restart still run. --force does not
+    bypass a hold.
+  - If the active version differs from the recorded hold, a warning is printed
+    and the hold is updated to the active version; that version is kept. A
+    missing or invalid hold file is warned about and ignored (not held).
+  - hold and unhold are idempotent. unhold on an unheld setup prints a notice
+    and exits 0.
+  - --check is read-only: nothing is installed and no service is stopped or
+    restarted; a hold mismatch is reported without writing the hold file.
+
+Exit status:
+  0  Success (including already up to date, held, hold/unhold, and help)
+  1  Update failure (registry lookup, npm install, version verification, hold
+     state write, plugin update, profile validation, or service restart);
+     profile validation and service restart still run after an earlier failure.
+     Stale temp directory removal failures are warnings only unless npm also
+     fails. --check returns 1 if the registry lookup fails.
+  2  Invalid arguments
+EOF
+}
+
+is_version() {
+    case "${1:-}" in
+        [0-9]*)
+            case "$1" in
+                *[!0-9A-Za-z._+-]*) return 1 ;;
+            esac
+            return 0
+            ;;
+        *) return 1 ;;
     esac
-    shift
-done
+}
+
+ver_of() {
+    local out v
+    out="$("$1" --version 2>/dev/null)" || return 0
+    v="$(printf '%s\n' "$out" | awk 'NF { print $NF; exit }')"
+    v="${v#v}"
+    is_version "$v" || return 1
+    printf '%s\n' "$v"
+}
+
+read_hold() {
+    local h
+    [ -e "$HOLD_FILE" ] || return 1
+    h="$(awk 'NF { print $1; exit }' "$HOLD_FILE" 2>/dev/null || true)"
+    if ! is_version "$h"; then
+        warn "Hold file $HOLD_FILE is empty or invalid; ignoring it (not held)"
+        return 1
+    fi
+    printf '%s\n' "$h"
+}
+
+write_hold() {
+    local ver="$1" dir tmp
+    dir="$(dirname "$HOLD_FILE")"
+    if ! mkdir -p "$dir" 2>/dev/null; then
+        warn "Cannot create state directory: $dir"
+        return 1
+    fi
+    tmp="$dir/.update-hold.tmp.$$"
+    if printf '%s\n' "$ver" > "$tmp" 2>/dev/null && mv -f "$tmp" "$HOLD_FILE" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$tmp" 2>/dev/null || true
+    warn "Cannot write hold file: $HOLD_FILE"
+    return 1
+}
+
+cmd_hold() {
+    local active current existing
+    active="$(type -P dsh 2>/dev/null || true)"
+    current="$(ver_of "${active:-dsh}" || true)"
+    if ! is_version "$current"; then
+        warn "Cannot determine the active DSH version (${active:-dsh not found}); not holding"
+        return 1
+    fi
+    existing="$(read_hold || true)"
+    if [ "$existing" = "$current" ]; then
+        log "Already holding DSH $current (hold file: $HOLD_FILE)"
+        return 0
+    fi
+    write_hold "$current" || return 1
+    log "Holding DSH $current (hold file: $HOLD_FILE)"
+    log "DSH package updates are skipped while held; profile plugins are still updated"
+    return 0
+}
+
+cmd_unhold() {
+    if [ ! -e "$HOLD_FILE" ]; then
+        log "Not held (no hold file at $HOLD_FILE)"
+        return 0
+    fi
+    if rm -f "$HOLD_FILE" 2>/dev/null; then
+        log "Released hold (removed $HOLD_FILE); DSH updates resumed"
+        return 0
+    fi
+    warn "Cannot remove hold file: $HOLD_FILE"
+    return 1
+}
 
 # ---- choose node/npm: use the isolated Node 24 when ~/.local/node24 exists, else system node ---
-if [ -d "$HOME/.local/node24" ]; then
-    for d in "$HOME"/.local/node24/node-v*/bin; do [ -d "$d" ] && PATH="$d:$PATH"; done
-    PATH="$HOME/.local/node24/bin:$PATH"
-fi
-export PATH
+setup_node_path() {
+    if [ -d "$HOME/.local/node24" ]; then
+        local d
+        for d in "$HOME"/.local/node24/node-v*/bin; do [ -d "$d" ] && PATH="$d:$PATH"; done
+        PATH="$HOME/.local/node24/bin:$PATH"
+    fi
+    export PATH
+}
 
 # ---- find the install prefix (prefer the `dsh` symlink, else try common prefixes)--------------
 find_prefix() {
@@ -63,167 +199,337 @@ find_prefix() {
     return 1
 }
 
-PREFIX="${DSH_PREFIX:-$(find_prefix || true)}"
-if [ -z "$PREFIX" ] || [ ! -f "$PREFIX/lib/node_modules/@deepseek-ai/dsh/package.json" ]; then
-    warn "no installed @deepseek-ai/dsh found (use DSH_PREFIX=... to set the prefix)"
-    exit 1
-fi
-
-ver_of() { "$1" --version 2>/dev/null | awk '{print $NF}' | sed 's/^v//'; }
-current="$(ver_of dsh)"
-log "Current DSH: ${current:-unknown}   prefix: $PREFIX   registry: $(npm config get registry 2>/dev/null)"
-
-# ---- query registries: use whichever answers fastest with the newest version ----------------
 fetch_meta() { curl -fsSL --connect-timeout 6 --max-time 40 "$1" 2>/dev/null; }
-json_tag() { python3 -c 'import sys,json;d=json.load(sys.stdin);print((d.get("dist-tags") or {}).get(sys.argv[1],""))' "$1"; }
-json_has() { python3 -c 'import sys,json;d=json.load(sys.stdin);sys.exit(0 if sys.argv[1] in (d.get("versions") or {}) else 1)' "$1"; }
 
-REGS=("$(npm config get registry 2>/dev/null || echo https://registry.npmjs.org/)")
-REGS+=("https://registry.npmjs.org/" "https://registry.npmmirror.com/")
+json_tag() {
+    python3 -c 'import re,sys,json
+try:
+    d=json.load(sys.stdin)
+    v=(d.get("dist-tags") or {}).get(sys.argv[1],"")
+except Exception:
+    sys.exit(1)
+if not isinstance(v,str) or not re.match(r"^[0-9][0-9A-Za-z._+-]*$", v):
+    sys.exit(1)
+print(v)' "$1"
+}
 
-log "Looking up dist-tag $TAG for @deepseek-ai/dsh…"
-declare -A REGVER=()
-best=""
-for reg in "${REGS[@]}"; do
-    reg="${reg%/}"
-    [ -n "$reg" ] || continue
-    [ -n "${REGVER[$reg]:-}" ] && continue
-    meta="$(fetch_meta "$reg/@deepseek-ai/dsh")" || continue
-    v="$(printf '%s' "$meta" | json_tag "$TAG" 2>/dev/null)" || continue
-    [ -n "$v" ] || continue
-    REGVER[$reg]="$v"
-    ok "$reg -> $v"
-    if [ -z "$best" ] || [ "$(printf '%s\n%s\n' "$best" "$v" | sort -V | tail -1)" = "$v" ]; then
-        best="$v"
-    fi
-done
+json_has() {
+    python3 -c 'import re,sys,json
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+v=sys.argv[1]
+if not re.match(r"^[0-9][0-9A-Za-z._+-]*$", v):
+    sys.exit(1)
+sys.exit(0 if isinstance(d.get("versions"),dict) and v in d["versions"] else 1)' "$1"
+}
 
-if [ -z "$best" ]; then
-    warn "neither registry returned a $TAG version (network/proxy issue); nothing changed"
-    exit 1
-fi
-
-REG=""
-for reg in "${REGS[@]}"; do
-    reg="${reg%/}"
-    [ "${REGVER[$reg]:-}" = "$best" ] && { REG="$reg"; break; }
-done
-
-# node version (npm only warns EBADENGINE instead of blocking the install; surfaced explicitly here)
-if [ -n "$REG" ]; then
-    req_node="$(fetch_meta "$REG/@deepseek-ai/dsh" | python3 -c 'import json,sys
-d=json.load(sys.stdin)
-print((((d.get("versions") or {}).get(sys.argv[1]) or {}).get("engines") or {}).get("node",""))' "$best" 2>/dev/null)"
-    if [ -n "$req_node" ]; then
-        req_major="$(printf '%s' "$req_node" | grep -o '[0-9]\+' | head -1)"
-        cur_v="$(node -v 2>/dev/null | tr -d v)"
-        cur_major="${cur_v%%.*}"
-        if [ -n "$req_major" ] && [ -n "$cur_major" ] && [ "$cur_major" -lt "$req_major" ]; then
-            warn "package $best requires node $req_node, current is v$cur_v: npm only warns, but runtime may misbehave"
-        fi
-    fi
-fi
-
-if [ "$current" = "$best" ] && [ "$FORCE" = 0 ]; then
-    log "DSH already up to date ($best)"
-    best=""
-elif [ -n "$current" ] && [ "$(printf '%s\n%s\n' "$current" "$best" | sort -V | tail -1)" != "$best" ] && [ "$FORCE" = 0 ]; then
-    log "registry $TAG version $best is not newer than current $current; skipping the binary update (--force overrides)"
-    best=""
-else
-    log "DSH will update: ${current:-unknown} -> $best (from $REG)"
-fi
-
-if [ "$CHECK" = 1 ]; then
-    log "--check: nothing installed. Dry run finished."
-    exit 0
-fi
-
-# ---- package itself ------------------------------------------------------
-if [ -n "$best" ]; then
-    # Stop dsh-web first: running old code while npm replaces the tree yields ENOTEMPTY / EBUSY; restart after install
-    if systemctl --user is-active --quiet dsh-web 2>/dev/null; then
-        WEB_WAS_ACTIVE=1
-        log "Stopping dsh-web.service (avoids npm failures while replacing the tree)…"
-        systemctl --user stop dsh-web || true
-    fi
-    # Remove npm temp directories left by an interrupted run (they cause ENOTEMPTY: rename ... .dsh-XXXXXXXX)
-    if [ -d "$PREFIX/lib/node_modules/@deepseek-ai" ]; then
-        while IFS= read -r stale; do
-            [ -n "$stale" ] || continue
-            warn "removing stale npm temp directory: $stale"
-            rm -rf -- "$stale"
-        done < <(find "$PREFIX/lib/node_modules/@deepseek-ai" -maxdepth 1 -name '.dsh-*' 2>/dev/null)
-    fi
-    SUDO=""
-    [ -w "$PREFIX/lib/node_modules" ] || SUDO="sudo"
-    NICE=()
-    # Power limits of phone/ARM hosts: cap at 2 cores + nice 19 to avoid current spikes on large installs
-    if [ -d /sys/class/power_supply/pm8150b-charger ] && command -v taskset >/dev/null 2>&1; then
-        NICE=(taskset -c 0,1 nice -n 19)
-    fi
-    npm_args=(install -g --prefix "$PREFIX" --no-audit --no-fund --registry "$REG" "@deepseek-ai/dsh@$best")
-    log "Installing @deepseek-ai/dsh@$best …"
+SUDO=""
+run_root() {
     if [ -n "$SUDO" ]; then
+        if ! command -v sudo >/dev/null 2>&1; then
+            warn "sudo is required to write the install prefix but is not available"
+            return 1
+        fi
         if [ -n "${SUDO_PASS:-}" ]; then
-            printf '%s\n' "$SUDO_PASS" | sudo -S -p '' "${NICE[@]}" npm "${npm_args[@]}"
+            printf '%s\n' "$SUDO_PASS" | sudo -S -p '' "$@"
         else
-            sudo "${NICE[@]}" npm "${npm_args[@]}"
+            sudo "$@"
         fi
     else
-        "${NICE[@]}" npm "${npm_args[@]}"
+        "$@"
     fi
-    rc=$?
-    hash -r 2>/dev/null || true
-    now="$(ver_of dsh)"
-    if [ "$rc" = 0 ] && [ "$now" = "$best" ]; then
-        log "DSH updated -> $now"
-    else
-        warn "DSH update failed (npm rc=$rc, got ${now:-unknown}, expected $best)"
-        warn "Roll back with: npm install -g --prefix $PREFIX @deepseek-ai/dsh@${current:-<previous>}"
-        if [ "$SKIP_PLUGINS" = 1 ]; then exit 1; fi
-        warn "continuing anyway to align profile plugins…"
-    fi
-    target="$best"
-else
-    target="$current"
-fi
+}
 
-# ---- profile plugins -----------------------------------------------------
-if [ "$SKIP_PLUGINS" = 0 ]; then
+update_main() {
+    local current held best target now rc meta v reg req_node req_major cur_v cur_major
+    local stale prof npm_reg
+    local binary_failed=0 plugin_failed=0 profile_failed=0 restart_failed=0 did_update=0
+    local -A REGVER=() REGMETA=()
+    SUDO=""
+
+    PREFIX="${DSH_PREFIX:-$(find_prefix || true)}"
+    if [ -z "$PREFIX" ] || [ ! -f "$PREFIX/lib/node_modules/@deepseek-ai/dsh/package.json" ]; then
+        warn "no installed @deepseek-ai/dsh found (use DSH_PREFIX=... to set the prefix)"
+        return 1
+    fi
+
+    current="$(ver_of dsh || true)"
+    log "Current DSH: ${current:-unknown}   prefix: $PREFIX"
+    held="$(read_hold || true)"
+    best=""
+    target="$current"
+
+    if is_version "$held"; then
+        log "DSH update skipped: held at DSH $held"
+        if ! is_version "$current"; then
+            warn "Cannot determine the active DSH version; keeping hold at $held"
+        elif [ "$current" != "$held" ]; then
+            if [ "$CHECK" = 1 ]; then
+                warn "Active DSH version $current differs from held version $held; --check would update the hold to $current (keeping current version $current)"
+            else
+                warn "Active DSH version $current differs from held version $held; keeping current version $current and updating hold"
+                if write_hold "$current"; then
+                    held="$current"
+                    log "Hold updated to $current"
+                else
+                    binary_failed=1
+                fi
+            fi
+        fi
+    else
+        npm_reg="$(npm config get registry 2>/dev/null || true)"
+        [ -n "$npm_reg" ] || npm_reg="https://registry.npmjs.org/"
+        log "Looking up dist-tag $TAG for @deepseek-ai/dsh… (registry: $npm_reg)"
+        local -a REGS=("$npm_reg" "https://registry.npmjs.org/" "https://registry.npmmirror.com/")
+        for reg in "${REGS[@]}"; do
+            reg="${reg%/}"
+            [ -n "$reg" ] || continue
+            [ -n "${REGVER[$reg]:-}" ] && continue
+            meta="$(fetch_meta "$reg/@deepseek-ai/dsh")" || continue
+            v="$(printf '%s' "$meta" | json_tag "$TAG" 2>/dev/null)" || continue
+            is_version "$v" || continue
+            if ! printf '%s' "$meta" | json_has "$v" 2>/dev/null; then
+                warn "registry $reg advertises $TAG -> $v, but $v is missing from its versions map; ignoring"
+                continue
+            fi
+            REGVER[$reg]="$v"
+            REGMETA[$reg]="$meta"
+            ok "$reg -> $v"
+            if [ -z "$best" ] || [ "$(printf '%s\n%s\n' "$best" "$v" | sort -V | tail -1)" = "$v" ]; then
+                best="$v"
+            fi
+        done
+
+        if [ -z "$best" ]; then
+            warn "neither registry returned a valid $TAG version (network/proxy or metadata issue); skipping the DSH package update"
+            binary_failed=1
+        else
+            REG=""
+            for reg in "${REGS[@]}"; do
+                reg="${reg%/}"
+                [ "${REGVER[$reg]:-}" = "$best" ] && { REG="$reg"; break; }
+            done
+            # node version (npm only warns EBADENGINE instead of blocking the install; surfaced explicitly here)
+            if [ -n "$REG" ]; then
+                req_node="$(printf '%s' "${REGMETA[$REG]:-}" | python3 -c 'import json,sys
+try:
+    d=json.load(sys.stdin)
+    print((((d.get("versions") or {}).get(sys.argv[1]) or {}).get("engines") or {}).get("node",""))
+except Exception:
+    pass' "$best" 2>/dev/null)"
+                if [ -n "$req_node" ]; then
+                    req_major="$(printf '%s' "$req_node" | grep -o '[0-9]\+' | head -1)"
+                    cur_v="$(node -v 2>/dev/null | tr -d v)"
+                    cur_major="${cur_v%%.*}"
+                    case "$req_major" in ''|*[!0-9]*) req_major="" ;; esac
+                    case "$cur_major" in ''|*[!0-9]*) cur_major="" ;; esac
+                    if [ -n "$req_major" ] && [ -n "$cur_major" ] && [ "$cur_major" -lt "$req_major" ]; then
+                        warn "package $best requires node $req_node, current is v$cur_v: npm only warns, but runtime may misbehave"
+                    fi
+                fi
+            fi
+
+            if [ "$current" = "$best" ] && [ "$FORCE" = 0 ]; then
+                log "DSH already up to date ($best)"
+                best=""
+            elif is_version "$current" && [ "$(printf '%s\n%s\n' "$current" "$best" | sort -V | tail -1)" != "$best" ] && [ "$FORCE" = 0 ]; then
+                log "registry $TAG version $best is not newer than current $current; skipping the DSH package update (--force overrides)"
+                best=""
+            else
+                log "DSH will update: ${current:-unknown} -> $best (from $REG)"
+            fi
+        fi
+    fi
+
+    if [ "$CHECK" = 1 ]; then
+        log "--check: nothing installed. Dry run finished."
+        [ "$binary_failed" = 0 ] || return 1
+        return 0
+    fi
+
+    # ---- package itself ------------------------------------------------------
+    if [ -n "$best" ]; then
+        if [ ! -w "$PREFIX/lib/node_modules" ] \
+            || { [ -d "$PREFIX/lib/node_modules/@deepseek-ai" ] && [ ! -w "$PREFIX/lib/node_modules/@deepseek-ai" ]; }; then
+            SUDO="sudo"
+        else
+            SUDO=""
+        fi
+
+        # Stop dsh-web first: running old code while npm replaces the tree yields ENOTEMPTY / EBUSY; restart after install
+        if systemctl --user is-active --quiet dsh-web 2>/dev/null; then
+            WEB_WAS_ACTIVE=1
+            log "Stopping dsh-web.service (avoids npm failures while replacing the tree)…"
+            systemctl --user stop dsh-web || true
+        fi
+        # Remove npm temp directories left by an interrupted run (they cause ENOTEMPTY: rename ... .dsh-XXXXXXXX)
+        if [ -d "$PREFIX/lib/node_modules/@deepseek-ai" ]; then
+            while IFS= read -r stale; do
+                [ -n "$stale" ] || continue
+                warn "removing stale npm temp directory: $stale"
+                if rm -rf -- "$stale" 2>/dev/null; then
+                    :
+                elif [ -n "$SUDO" ] && run_root rm -rf -- "$stale" 2>/dev/null; then
+                    :
+                else
+                    warn "failed to remove stale npm temp directory: $stale (check permissions; npm may fail with ENOTEMPTY)"
+                fi
+            done < <(find "$PREFIX/lib/node_modules/@deepseek-ai" -maxdepth 1 -name '.dsh-*' 2>/dev/null)
+        fi
+        NICE=()
+        # Power limits of phone/ARM hosts: cap at 2 cores + nice 19 to avoid current spikes on large installs
+        if [ -d /sys/class/power_supply/pm8150b-charger ] && command -v taskset >/dev/null 2>&1; then
+            NICE=(taskset -c 0,1 nice -n 19)
+        fi
+        npm_args=(install -g --prefix "$PREFIX" --no-audit --no-fund --registry "$REG" "@deepseek-ai/dsh@$best")
+        log "Installing @deepseek-ai/dsh@$best …"
+        if run_root "${NICE[@]}" npm "${npm_args[@]}"; then rc=0; else rc=$?; fi
+        hash -r 2>/dev/null || true
+        now="$(ver_of dsh || true)"
+        if [ "$rc" = 0 ] && [ "$now" = "$best" ]; then
+            log "DSH updated -> $now"
+            did_update=1
+            target="$now"
+        else
+            warn "DSH update failed (npm rc=$rc, got ${now:-unknown}, expected $best)"
+            warn "Roll back with: npm install -g --prefix $PREFIX @deepseek-ai/dsh@${current:-<previous>}"
+            binary_failed=1
+            target="$current"
+        fi
+    fi
+
+    # ---- profile plugins -----------------------------------------------------
+    if [ "$SKIP_PLUGINS" = 0 ]; then
+        for pj in "$HOME"/.dsh/profiles/*/package.json; do
+            [ -f "$pj" ] || continue
+            prof="$(basename "$(dirname "$pj")")"
+            # 2026-11-10: no longer align the ACP delegation plugin (opencode acp bridge) — removed by
+            # user decision; no profile should install it again (the old block re-added it).
+            log "profile [$prof]: pnpm update (refreshes github: deps etc.)…"
+            if dsh plugin --profile "$prof" update; then
+                :
+            else
+                warn "profile [$prof] pnpm update failed (DSH itself is unaffected)"
+                plugin_failed=1
+            fi
+        done
+    fi
+
+    # ---- verification and activation -----------------------------------------
+    log "Verifying each profile config assembles (no config changes, no processes)…"
     for pj in "$HOME"/.dsh/profiles/*/package.json; do
         [ -f "$pj" ] || continue
         prof="$(basename "$(dirname "$pj")")"
-        # 2026-11-10: no longer align the ACP delegation plugin (opencode acp bridge) — removed by
-        # user decision; no profile should install it again (the old block re-added it).
-        log "profile [$prof]: pnpm update (refreshes github: deps etc.)…"
-        dsh plugin --profile "$prof" update || warn "profile [$prof] pnpm update failed (DSH itself is unaffected)"
+        if timeout 180 dsh --profile "$prof" --dump-config >/dev/null 2>&1; then
+            ok "profile [$prof] config assembles"
+        else
+            warn "profile [$prof] --dump-config failed; check whether ~/.dsh/profiles/$prof/cordis.patch.yml needs updating"
+            profile_failed=1
+        fi
+    done
+
+    if [ "$WEB_WAS_ACTIVE" = 1 ] || [ "$RESTART" = 1 ]; then
+        if systemctl --user is-active --quiet dsh-web 2>/dev/null && [ "$RESTART" = 0 ]; then
+            :
+        else
+            log "Restarting dsh-web.service …"
+            if ! systemctl --user restart dsh-web; then
+                warn "Failed to restart dsh-web.service; check journalctl --user -u dsh-web -n 50"
+                restart_failed=1
+            else
+                sleep 3
+                if systemctl --user is-active --quiet dsh-web; then
+                    if [ "$did_update" = 1 ]; then
+                        ok "dsh-web is running again on the new version"
+                    else
+                        ok "dsh-web is running again"
+                    fi
+                else
+                    warn "dsh-web did not come back up; check journalctl --user -u dsh-web -n 50"
+                    restart_failed=1
+                fi
+            fi
+        fi
+    elif systemctl --user is-active --quiet dsh-web 2>/dev/null; then
+        if [ "$did_update" = 1 ]; then
+            log "Note: dsh-web is running; restart it to use the new version: systemctl --user restart dsh-web"
+        elif is_version "$held"; then
+            log "Note: dsh-web is running; DSH is held at $held (binary not restarted)"
+        fi
+    fi
+
+    if [ "$binary_failed" = 1 ] || [ "$plugin_failed" = 1 ] || [ "$profile_failed" = 1 ] || [ "$restart_failed" = 1 ]; then
+        log "Done with errors; see warnings above."
+        return 1
+    fi
+    log "Done."
+    return 0
+}
+
+CHECK=0 RESTART=0 SKIP_PLUGINS=0 FORCE=0 TAG=latest WEB_WAS_ACTIVE=0
+SUBCMD=""
+
+# ---- argument parsing -----------------------------------------------------
+if [ "$#" -gt 0 ]; then
+    case "$1" in
+        -h|--help|hold|unhold)
+            if [ "$#" -ne 1 ]; then
+                warn "Too many arguments: $*"
+                usage >&2
+                exit 2
+            fi
+            case "$1" in
+                -h|--help) usage; exit 0 ;;
+                *) SUBCMD="$1" ;;
+            esac
+            ;;
+        *) SUBCMD="" ;;
+    esac
+fi
+
+if [ -z "$SUBCMD" ]; then
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --check | -n)   CHECK=1 ;;
+            --restart)      RESTART=1 ;;
+            --skip-plugins) SKIP_PLUGINS=1 ;;
+            --force)        FORCE=1 ;;
+            --tag)
+                if [ "$#" -lt 2 ] || [ -z "${2:-}" ] || [ "${2#-}" != "$2" ]; then
+                    warn "Option --tag requires a value"
+                    usage >&2
+                    exit 2
+                fi
+                TAG="$2"
+                shift
+                ;;
+            -h | --help)
+                warn "Unexpected argument: $1"
+                usage >&2
+                exit 2
+                ;;
+            *)
+                warn "Unknown argument: $1"
+                usage >&2
+                exit 2
+                ;;
+        esac
+        shift
     done
 fi
 
-# ---- verification and activation -----------------------------------------
-log "Verifying each profile config assembles (no config changes, no processes)…"
-for pj in "$HOME"/.dsh/profiles/*/package.json; do
-    [ -f "$pj" ] || continue
-    prof="$(basename "$(dirname "$pj")")"
-    if timeout 180 dsh --profile "$prof" --dump-config >/dev/null 2>&1; then
-        ok "profile [$prof] config assembles"
-    else
-        warn "profile [$prof] --dump-config failed; check whether ~/.dsh/profiles/$prof/cordis.patch.yml needs updating"
-    fi
-done
+setup_node_path
 
-if [ "$WEB_WAS_ACTIVE" = 1 ] || [ "$RESTART" = 1 ]; then
-    if systemctl --user is-active --quiet dsh-web 2>/dev/null && [ "$RESTART" = 0 ]; then
-        :
-    else
-        log "Restarting dsh-web.service …"
-        systemctl --user restart dsh-web
-        sleep 3
-        if systemctl --user is-active --quiet dsh-web; then ok "dsh-web is running again on the new version"; else warn "dsh-web did not come back up; check journalctl --user -u dsh-web -n 50"; fi
-    fi
-elif systemctl --user is-active --quiet dsh-web 2>/dev/null; then
-    log "Note: dsh-web is running; restart it to use the new version: systemctl --user restart dsh-web"
+if [ "$SUBCMD" = "hold" ]; then
+    cmd_hold
+    exit $?
+fi
+if [ "$SUBCMD" = "unhold" ]; then
+    cmd_unhold
+    exit $?
 fi
 
-log "Done."
+update_main
+exit $?
