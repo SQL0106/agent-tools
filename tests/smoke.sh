@@ -22,7 +22,7 @@ for f in "$SRC"/bin/*; do
 done
 
 # --help for every entry (safe equivalent usage where --help is unsupported)
-for t in rsh rshc wsh sess ssh-unlock sudo-run session-search och mcpctl oc-update oc-pair module-new net-verify; do
+for t in rsh rshc wsh sess ssh-unlock sudo-run session-search och mcpctl oc-update oc-pair module-new dsh-pair net-verify; do
     out=$("$BIN/$t" --help 2>&1); rc=$?
     first=$(printf '%s' "$out" | sed -n '1p')
     [ "$rc" -eq 0 ] && [ -n "$first" ] && ok "$t --help: $first" || bad "$t --help rc=$rc first=$first"

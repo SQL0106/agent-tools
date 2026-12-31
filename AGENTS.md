@@ -46,6 +46,7 @@ install.sh    symlink installation + optional ssh-agent unit
 | `bin/och` | Legacy v1 database queries; use session-search for new databases |
 | `bin/mcpctl` | Claude Code MCP toggle |
 | `bin/oc-update` `bin/oc-pair` | opencode core update / server pairing |
+| `bin/dsh-pair` | DeepSeek Harness WebUI pairing (systemd user unit + relay), `dsh-pair --help` |
 | `bin/net-verify` | Local network self-check (TUN/mihomo/DNS/mirror), see docs/net-verify.md; `--timers` installs timers |
 | `rules/shared/` | Shared rules layer (same git source on all three machines); `./install.sh --rules` installs symlinks, `--rules --check` verifies |
 

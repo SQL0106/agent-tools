@@ -1,0 +1,322 @@
+#!/usr/bin/env bash
+# dsh-pair — print tokenized URLs for the DeepSeek Harness WebUI (dsh web).
+#
+# dsh web binds 127.0.0.1 only; dsh-relay.py exposes it on LAN IPv4 and [::].
+# Each dsh-web process has its own random launch token, which `dsh web` prints
+# at startup as "dsh web: http://127.0.0.1:<port>/?token=<token>". This script
+# reads that line from the journal for the current unit invocation, checks the
+# relay listeners, and prints links for every address that actually works.
+set -uo pipefail
+
+# systemctl --user and journalctl --user require XDG_RUNTIME_DIR, which is not
+# set in non-login shells (containers, cron).
+if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then
+  export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+fi
+
+PORT="${DSH_WEB_PORT:-3080}"
+UNIT="${DSH_WEB_UNIT:-dsh-web}"
+CONFIRM_RESTART=1
+MODE="pair"
+MASK=0
+# 240 * 0.5s = 120s. dsh web can take ~1 minute to print its entry URL when
+# plugins (MCP clients etc.) are still settling.
+TOKEN_WAIT_TRIES="${DSH_PAIR_TOKEN_WAIT_TRIES:-240}"
+
+say()  { printf '%s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+
+usage() {
+  cat <<'EOF'
+Usage: dsh-pair [options]
+
+Ensure the DeepSeek Harness WebUI (dsh web) is running, verify the relay
+listeners, and print tokenized links for every reachable address.
+
+Options:
+  -y, --yes      allow automatic restarts (rotates the token) without prompting
+  --local        print only the localhost link
+  --restart      force a dsh-web restart to obtain a fresh token, then print links
+  --mask         mask the token in printed links (safe for screenshots)
+  -h, --help     show this help
+
+Environment:
+  DSH_WEB_PORT   web port (default: 3080)
+  DSH_WEB_UNIT   systemd user unit (default: dsh-web)
+EOF
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    -y|--yes)  CONFIRM_RESTART=0 ;;
+    --local)   MODE="local" ;;
+    --restart) MODE="restart" ;;
+    --mask)    MASK=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *)         printf 'dsh-pair: unknown option: %s\n' "$arg" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+COOKIE_JAR=$(mktemp "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/dsh-pair-cookie.XXXXXX")
+trap 'rm -f "$COOKIE_JAR"' EXIT
+
+confirm_restart() {
+  [ "$CONFIRM_RESTART" -eq 0 ] && return 0
+  if [ ! -t 0 ]; then
+    warn "non-interactive stdin; pass -y to allow a restart"
+    return 1
+  fi
+  printf 'Restarting rotates the token (open browser sessions must reload). Continue? [y/N] '
+  local answer
+  read -r answer || return 1
+  case "$answer" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
+}
+
+# ---------- service control ----------
+
+unit_active() {
+  systemctl --user is-active --quiet "$UNIT" 2>/dev/null
+}
+
+wait_active() {
+  local _
+  for _ in $(seq 1 40); do
+    unit_active && return 0
+    sleep 0.5
+  done
+  warn "$UNIT did not become active within 20s"
+  return 1
+}
+
+start_unit() {
+  say "→ starting $UNIT"
+  systemctl --user start "$UNIT" || return 1
+  wait_active
+}
+
+restart_unit() {
+  confirm_restart || { say "cancelled"; return 1; }
+  say "→ restarting $UNIT (token rotates)"
+  systemctl --user restart "$UNIT" || return 1
+  wait_active
+}
+
+# ---------- token discovery ----------
+
+unit_invocation() {
+  systemctl --user show -p InvocationID --value "$UNIT" 2>/dev/null || true
+}
+
+journal_lines() {
+  local invocation="$1"
+  if [ -n "$invocation" ]; then
+    journalctl --user -u "$UNIT" _SYSTEMD_INVOCATION_ID="$invocation" \
+      --no-pager -n 500 2>/dev/null && return 0
+    sudo -n journalctl _SYSTEMD_INVOCATION_ID="$invocation" \
+      --no-pager -n 500 2>/dev/null && return 0
+  else
+    journalctl --user -u "$UNIT" --no-pager -n 500 2>/dev/null && return 0
+    sudo -n journalctl _SYSTEMD_USER_UNIT="$UNIT.service" \
+      --no-pager -n 500 2>/dev/null && return 0
+  fi
+  return 1
+}
+
+current_token() {
+  local lines token
+  lines=$(journal_lines "$(unit_invocation)") || true
+  [ -n "$lines" ] || return 0
+  # Prefer the published entry URL; fall back to any token= field.
+  token=$(printf '%s\n' "$lines" \
+    | sed -nE 's/.*dsh web: https?:\/\/[^ ]*[?&]token=([A-Za-z0-9_-]{8,}).*/\1/p' \
+    | tail -1)
+  if [ -z "$token" ]; then
+    token=$(printf '%s\n' "$lines" \
+      | grep -oE 'token=[A-Za-z0-9_-]{8,}' 2>/dev/null \
+      | tail -1 | cut -d= -f2)
+  fi
+  printf '%s' "$token"
+}
+
+wait_for_token() {
+  local tries="$1" token _
+  for _ in $(seq 1 "$tries"); do
+    token=$(current_token)
+    if [ -n "$token" ]; then
+      printf '%s' "$token"
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+# ---------- listeners ----------
+
+listen_addrs() {
+  ss -lntH "sport = :$PORT" 2>/dev/null | awk '{print $4}' | sort -u
+}
+
+relay_lan4() {
+  listen_addrs | sed -n 's/^\([0-9.]*\):'"$PORT"'$/\1/p' | grep -v '^127\.' || true
+}
+
+# ---------- probing and links ----------
+
+probe() {
+  local host="$1" url code
+  case "$host" in
+    *:*) url="http://[$host]:${PORT}/?token=${TOKEN}" ;;
+    *)   url="http://${host}:${PORT}/?token=${TOKEN}" ;;
+  esac
+  # A valid token answers 303 to the clean URL and sets a cookie; only the
+  # final 200 after following the redirect proves token, Host fence, and bind
+  # all work. --noproxy keeps ambient proxy settings out of local probes.
+  code=$(curl --noproxy '*' -sL -c "$COOKIE_JAR" -b "$COOKIE_JAR" \
+    -o /dev/null -w '%{http_code}' -m 4 "$url" 2>/dev/null)
+  rm -f "$COOKIE_JAR"
+  [ "$code" = "200" ]
+}
+
+mask_token() {
+  local token="$1"
+  if [ "$MASK" -eq 1 ]; then
+    printf '%s…%s' "${token:0:4}" "${token: -4}"
+  else
+    printf '%s' "$token"
+  fi
+}
+
+link_for() {
+  local host="$1" shown
+  shown=$(mask_token "$TOKEN")
+  case "$host" in
+    *:*) printf 'http://[%s]:%s/?token=%s' "$host" "$PORT" "$shown" ;;
+    *)   printf 'http://%s:%s/?token=%s' "$host" "$PORT" "$shown" ;;
+  esac
+}
+
+set_if_unset() {
+  local name="$1"
+  [ -n "${!name:-}" ] || printf -v "$name" '%s' "$2"
+}
+
+print_links() {
+  local lan4 lan6 ts4 ts6 pub6 pub4 loopback link iface addr family found
+  found=0
+  say "  listening: $(listen_addrs | tr '\n' ' ')"
+  say
+
+  if probe localhost; then set_if_unset loopback "$(link_for localhost)"; fi
+
+  if [ "$MODE" != "local" ]; then
+    while read -r iface addr; do
+      [ -n "${addr:-}" ] || continue
+      case "$iface" in
+        Meta|mihomo|clash*|docker*|br-*|veth*|virbr*|lxc*|lxd*|podman*|tun*|tap*|zt*|wg*)
+          continue ;;
+      esac
+      addr=${addr%%/*}
+      case "$addr" in *:*) family=6 ;; *) family=4 ;; esac
+      case "$addr" in
+        127.*|::1)         continue ;;
+        198.18.*|198.19.*) continue ;;  # mihomo TUN fake-ip (IPv4)
+        fdfe:dcba:9876:*)  continue ;;  # mihomo TUN fake-ip (IPv6)
+        fd7a:115c:a1e0:*)  ;;          # Tailscale (IPv6)
+      esac
+      probe "$addr" || continue
+      link=$(link_for "$addr")
+      case "$addr" in
+        100.6[4-9].*|100.[7-9][0-9].*|100.1[0-2][0-7].*|fd7a:115c:a1e0:*)
+          set_if_unset "ts$family" "$link" ;;
+        10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|f[cd]*|f[cd]*:*)
+          set_if_unset "lan$family" "$link" ;;
+        *:*) set_if_unset pub6 "$link" ;;
+        *)   set_if_unset pub4 "$link" ;;
+      esac
+    done < <(ip -o addr show scope global 2>/dev/null | awk '{print $2, $4}')
+  fi
+
+  if [ -n "${lan4:-}" ]; then say "  LAN          $lan4"; found=1; fi
+  if [ -n "${lan6:-}" ]; then say "  LAN v6       $lan6"; found=1; fi
+  if [ -n "${pub6:-}" ]; then say "  public v6    $pub6"; found=1; fi
+  if [ -n "${pub4:-}" ]; then say "  public v4    $pub4"; found=1; fi
+  if [ -n "${ts4:-}" ];  then say "  Tailscale    $ts4";  found=1; fi
+  if [ -n "${ts6:-}" ];  then say "  Tailscale v6 $ts6";  found=1; fi
+  if [ -n "${loopback:-}" ]; then say "  localhost    $loopback"; found=1; fi
+  say
+  say "  The token changes on every dsh-web restart; an old token returns 401."
+  if [ "$found" -eq 0 ]; then
+    warn "no reachable link passed verification"
+    return 1
+  fi
+}
+
+check_relay() {
+  local bad=0 lan
+  lan=$(relay_lan4)
+  if [ -z "$lan" ]; then
+    bad=1
+    warn "relay is not bound to any non-loopback IPv4 (LAN unreachable)"
+    if listen_addrs | grep -q '^198\.18\.'; then
+      warn "relay bound to a 198.18.x address (mihomo TUN): detect_lan_ip was fooled"
+    fi
+    if grep -q 'skip_dev' "$HOME/.local/bin/dsh-relay.py" 2>/dev/null; then
+      say "  relay has skip_dev but failed to bind; restart $UNIT and retry"
+    elif [ -f "$HOME/.agent-oc/patch-dsh-relay-detect.py" ]; then
+      say "  apply patch: python3 ~/.agent-oc/patch-dsh-relay-detect.py, then restart $UNIT"
+    else
+      say "  fix detect_lan_ip in $HOME/.local/bin/dsh-relay.py, then restart $UNIT"
+    fi
+  else
+    say "  relay listening: IPv4 $(printf '%s' "$lan" | tr '\n' ' ')"
+  fi
+  listen_addrs | grep -q '^\[::\]' || {
+    warn "relay has no [::] listener (public IPv6 unavailable)"
+    bad=1
+  }
+  return "$bad"
+}
+
+# ---------- main ----------
+
+if ! unit_active; then
+  say "service $UNIT is not running"
+  if [ "$MODE" = "local" ]; then
+    warn "start it first with: dsh-pair -y"
+    exit 1
+  fi
+  start_unit || exit 1
+fi
+
+if [ "$MODE" = "restart" ]; then
+  restart_unit || exit 1
+fi
+
+TOKEN=$(wait_for_token "$TOKEN_WAIT_TRIES") || {
+  warn "no token in journal for $UNIT (startup incomplete or logs rotated)"
+  restart_unit || exit 1
+  TOKEN=$(wait_for_token "$TOKEN_WAIT_TRIES") || {
+    warn "still no token after restart; cannot build links"
+    exit 1
+  }
+}
+
+if [ "$MODE" != "local" ]; then
+  if ! check_relay; then
+    if [ "$CONFIRM_RESTART" -eq 0 ]; then
+      restart_unit || true
+      sleep 3
+      TOKEN=$(wait_for_token "$TOKEN_WAIT_TRIES") || TOKEN=""
+      if [ -z "$TOKEN" ]; then
+        warn "no token after restart"
+        exit 1
+      fi
+      check_relay || warn "relay still unhealthy; check dsh-relay.py and $UNIT ExecStart"
+    fi
+  fi
+fi
+
+say
+say "  DeepSeek Harness WebUI ($(hostname):${PORT})"
+print_links
