@@ -1,0 +1,904 @@
+#!/bin/bash
+# archive-scan-compress — compress self-scanned archive images/PDFs in place
+#
+#   images (jpg/jpeg/png) -> AVIF q=80 (metadata/alpha preserved, original removed)
+#   scanned PDFs          -> JPEG q=90 pages -> img2pdf -> pikepdf postprocess
+#                            (DocInfo/XMP/page boxes/rotation/content matrix kept)
+#
+# Default is --dry-run. Use --apply to modify files. Never touches non-matching files.
+# Usage: archive-scan-compress [options] PATH...
+set -u
+
+IMAGE_Q=80
+PDF_Q=90
+JOBS="$(nproc)"
+APPLY=0
+ONLY=""                 # "" | images | pdf
+MIN_SIZE=0
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/archive-scan-compress"
+TMP_BASE=""
+REPORT=""
+PRUNE=()
+
+usage() {
+    cat <<'EOF'
+archive-scan-compress — compress scanned archive images/PDFs in place
+
+Usage: archive-scan-compress [options] PATH...
+
+Modes:
+  --dry-run            List planned work only (default; touches nothing)
+  --apply              Actually compress and replace files
+
+Targets:
+  --images-only        Only jpg/jpeg/png -> AVIF (q=80, metadata/alpha kept)
+  --pdfs-only          Only scanned image-only PDFs -> JPEG q=90 re-embedded
+  --min-size SIZE      Skip files smaller than SIZE (bytes, or K/M/G suffix)
+  --prune NAME         Skip directories named NAME (repeatable)
+  --jobs N             Parallel jobs (default: nproc)
+  --image-quality N    AVIF color quality (default 80)
+  --pdf-quality N      JPEG quality for PDF pages (default 90)
+  --state-dir DIR      State/log dir (default: $XDG_STATE_HOME/archive-scan-compress)
+  --tmp-dir DIR        Temp work root (default: $TMPDIR or /tmp/opencode if present)
+  --report FILE        Write TSV report (overwritten)
+  --help               Show this help
+
+PDF safety: only PDFs where every page is a single drawing of one JPEG image
+(DCTDecode, no fonts/text/vector ops/annotations/masks) are processed; all other
+PDFs are skipped with a reason. Image metadata/EXIF/XMP/ICC, DocInfo, XMP, page
+boxes, rotation and mtime are preserved. File is replaced atomically only after
+verification (pages, geometry, metadata, render, smaller size); failures keep
+the original unchanged.
+EOF
+}
+
+# ---------- args ----------
+if [ $# -eq 0 ]; then usage >&2; exit 2; fi
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --help|-h) usage; exit 0 ;;
+        --dry-run) APPLY=0 ;;
+        --apply) APPLY=1 ;;
+        --images-only) ONLY="images" ;;
+        --pdfs-only) ONLY="pdf" ;;
+        --jobs) JOBS="${2:?--jobs needs a value}"; shift ;;
+        --jobs=*) JOBS="${1#--jobs=}" ;;
+        --image-quality) IMAGE_Q="${2:?}"; shift ;;
+        --pdf-quality) PDF_Q="${2:?}"; shift ;;
+        --min-size) MIN_SIZE="${2:?}"; shift ;;
+        --min-size=*) MIN_SIZE="${1#--min-size=}" ;;
+        --state-dir) STATE_DIR="${2:?}"; shift ;;
+        --tmp-dir) TMP_BASE="${2:?}"; shift ;;
+        --report) REPORT="${2:?}"; shift ;;
+        --prune) PRUNE+=("${2:?}"); shift ;;
+        -*) echo "未知参数: $1" >&2; exit 1 ;;
+        *) PATHS+=("$1") ;;
+    esac
+    shift
+done
+[ ${#PATHS[@]} -gt 0 ] || { echo "错误: 没有指定 PATH" >&2; exit 2; }
+
+parse_size() {
+    local s="$1" n u
+    n="${s%[kKmMgG]}"; u="${s##*[0-9]}"
+    case "$s" in
+        *k|*K) echo $((n*1024)) ;;
+        *m|*M) echo $((n*1024*1024)) ;;
+        *g|*G) echo $((n*1024*1024*1024)) ;;
+        *) echo "$s" ;;
+    esac
+}
+MIN_SIZE="$(parse_size "$MIN_SIZE")"
+[[ "$MIN_SIZE" =~ ^[0-9]+$ ]] || { echo "错误: --min-size 无效" >&2; exit 2; }
+[[ "$JOBS" =~ ^[0-9]+$ ]] && [ "$JOBS" -ge 1 ] || JOBS=1
+
+if [ -z "$TMP_BASE" ]; then
+    if [ -d /tmp/opencode ] && [ -w /tmp/opencode ]; then TMP_BASE="/tmp/opencode"
+    else TMP_BASE="${TMPDIR:-/tmp}"; fi
+fi
+
+PYTHON="$(command -v python3 2>/dev/null || echo /usr/bin/python3)"
+PYTHON_PDF=""
+for cand in "$PYTHON" /usr/bin/python3; do
+    [ -x "$cand" ] || continue
+    "$cand" -c 'import pikepdf' >/dev/null 2>&1 && { PYTHON_PDF="$cand"; break; }
+done
+PYHELPER="${PYTHON_PDF:-$PYTHON}"
+
+if [ -n "$ONLY" ] && [ "$ONLY" = "images" ]; then
+    for c in avifenc avifdec magick identify numfmt; do
+        command -v "$c" >/dev/null 2>&1 || { echo "错误: 缺少 $c" >&2; exit 1; }
+    done
+elif [ -n "$ONLY" ] && [ "$ONLY" = "pdf" ]; then
+    for c in pdfimages pdfinfo pdftoppm pdftotext img2pdf magick identify numfmt; do
+        command -v "$c" >/dev/null 2>&1 || { echo "错误: 缺少 $c" >&2; exit 1; }
+    done
+    [ -n "$PYTHON_PDF" ] || { echo "错误: 没有可 import pikepdf 的 python3（PDF 元数据/几何保留需要）" >&2; exit 1; }
+else
+    for c in avifenc avifdec magick identify numfmt pdfimages pdfinfo pdftoppm pdftotext img2pdf; do
+        command -v "$c" >/dev/null 2>&1 || { echo "错误: 缺少 $c" >&2; exit 1; }
+    done
+    [ -n "$PYTHON_PDF" ] || echo "警告: 无 pikepdf，PDF 将跳过（图片仍可处理）" >&2
+fi
+
+# ---------- state / report ----------
+DONE_LOG="$STATE_DIR/done.tsv"
+FAIL_LOG="$STATE_DIR/fail.tsv"
+declare -A DONE_MAP=()
+if [ "$APPLY" = "1" ]; then
+    mkdir -p "$STATE_DIR" "$TMP_BASE" || exit 1
+    touch "$DONE_LOG" "$FAIL_LOG"
+    while IFS=$'\t' read -r _k p sz mt; do
+        [ -n "${p:-}" ] && DONE_MAP["$p"]="${sz}|${mt}"
+    done < "$DONE_LOG"
+fi
+if [ -n "$REPORT" ]; then
+    mkdir -p "$(dirname "$REPORT")" 2>/dev/null || true
+    printf 'status\tkind\tpath\tbefore_bytes\tafter_bytes\tpages\tpage_size\trotate\tbefore_mtime\tafter_mtime\tmeta_before\tmeta_after\treason\n' > "$REPORT"
+fi
+sanitize() { local s="${1//$'\t'/ }"; s="${s//$'\n'/ }"; s="${s//$'\r'/ }"; printf '%s' "$s"; }
+report_row() { # status kind path before after pages psize rot bmtime amtime mb ma reason
+    [ -n "$REPORT" ] || return 0
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$(sanitize "$1")" "$(sanitize "$2")" "$(sanitize "$3")" "$4" "$5" "$6" "$7" "$8" \
+        "$9" "${10}" "$(sanitize "${11}")" "$(sanitize "${12}")" "$(sanitize "${13}")" >> "$REPORT"
+}
+
+# ---------- counters ----------
+declare -i N_OK=0 N_SKIP=0 N_FAIL=0 N_DONE=0 N_PLAN=0 N_MIN=0
+declare -i ORIG_BYTES=0 NEW_BYTES=0
+
+# ---------- embedded python helper ----------
+pyhelper() {
+    "$PYHELPER" - "$@" <<'PY'
+import sys, os, re, zlib, struct, json
+
+mode = sys.argv[1] if len(sys.argv) > 1 else ''
+
+def parse_jpeg_meta(path):
+    d = open(path, 'rb').read()
+    i = 2; exif = xmp = None; iccparts = {}; w = h = 0; comps = 0
+    while i + 4 <= len(d):
+        if d[i] != 0xFF:
+            break
+        m = d[i+1]
+        if m in (0xD8, 0xD9):
+            i += 2; continue
+        if m == 0xDA:
+            break
+        if i + 4 > len(d):
+            break
+        L = struct.unpack('>H', d[i+2:i+4])[0]
+        if L < 2:
+            break
+        pl = d[i+4:i+2+L]
+        if m in (0xC0,0xC1,0xC2,0xC3,0xC5,0xC6,0xC7,0xC9,0xCA,0xCB,0xCD,0xCE,0xCF) and len(pl) >= 6:
+            h, w = struct.unpack('>HH', pl[1:5]); comps = pl[5]
+        elif m == 0xE1 and pl.startswith(b'Exif\x00\x00'):
+            exif = pl[6:]
+        elif m == 0xE1 and pl.startswith(b'http://ns.adobe.com/xap/1.0/\x00'):
+            xmp = pl[29:]
+        elif m == 0xE2 and pl.startswith(b'ICC_PROFILE\x00') and len(pl) >= 14:
+            iccparts[pl[12]] = pl[14:]
+        i += 2 + L
+    icc = b''.join(iccparts[k] for k in sorted(iccparts)) if iccparts else None
+    return {'exif': exif, 'xmp': xmp, 'icc': icc, 'width': w, 'height': h,
+            'alpha': False, 'cs': 'gray' if comps == 1 else 'color'}
+
+def _png_raw_profile(data):
+    # ImageMagick raw profile: \n<type>\n<len>\n<hex...>
+    try:
+        m = re.match(rb'^\s*\n?([A-Za-z0-9 ]+)\n\s*(\d+)\n(.*)$', data, re.S)
+        if not m:
+            return None
+        n = int(m.group(2))
+        hx = re.sub(rb'\s+', b'', m.group(3))
+        raw = bytes.fromhex(hx.decode('ascii'))
+        return raw[:n]
+    except Exception:
+        return None
+
+def parse_png_meta(path):
+    d = open(path, 'rb').read()
+    if d[:8] != b'\x89PNG\r\n\x1a\n':
+        raise ValueError('not png')
+    i = 8; exif = xmp = icc = None; w = h = 0; has_alpha = False; chunk_names = set()
+    raw_prof = {}
+    while i + 8 <= len(d):
+        ln = struct.unpack('>I', d[i:i+4])[0]
+        typ = d[i+4:i+8]
+        data = d[i+8:i+8+ln]
+        i += 12 + ln
+        chunk_names.add(typ)
+        if typ == b'IHDR':
+            w, h, bd, ct = struct.unpack('>IIBB', data[:10])
+            has_alpha = (ct in (4, 6))
+        elif typ == b'tRNS':
+            has_alpha = True
+        elif typ == b'iCCP':
+            try:
+                nul = data.index(0)
+                comp = data[nul+1]
+                icc = zlib.decompress(data[nul+2:]) if comp == 0 else None
+            except Exception:
+                pass
+        elif typ == b'eXIf':
+            exif = data[6:] if data.startswith(b'Exif\x00\x00') else data
+        elif typ == b'iTXt':
+            try:
+                nul = data.index(0)
+                kw = data[:nul]
+                if kw == b'XML:com.adobe.xmp':
+                    cflag = data[nul+1]
+                    rest = data[nul+3:]
+                    z = rest.index(0)
+                    rest = rest[z+1:]
+                    z = rest.index(0)
+                    txt = rest[z+1:]
+                    xmp = zlib.decompress(txt) if cflag == 1 else txt
+            except Exception:
+                pass
+        elif typ in (b'zTXt', b'tEXt'):
+            try:
+                nul = data.index(0)
+                kw = data[:nul]
+                if typ == b'zTXt':
+                    txt = zlib.decompress(data[nul+2:])
+                else:
+                    txt = data[nul+1:]
+                if kw.startswith(b'Raw profile type '):
+                    raw_prof[kw[len(b'Raw profile type '):].decode('ascii', 'ignore').strip()] = txt
+            except Exception:
+                pass
+    for k, v in raw_prof.items():
+        data = _png_raw_profile(v)
+        if not data:
+            continue
+        k = k.lower()
+        if k == 'icc' and icc is None: icc = data
+        elif k == 'exif' and exif is None: exif = data[6:] if data.startswith(b'Exif\x00\x00') else data
+        elif k == 'xmp' and xmp is None: xmp = data
+    return {'exif': exif, 'xmp': xmp, 'icc': icc, 'width': w, 'height': h,
+            'alpha': has_alpha, 'cs': 'color'}
+
+def img_meta(path):
+    low = path.lower()
+    if low.endswith(('.jpg', '.jpeg', '.jpe', '.jfif')):
+        return parse_jpeg_meta(path)
+    if low.endswith('.png'):
+        return parse_png_meta(path)
+    raise ValueError('unsupported image type')
+
+if mode == 'img-meta-extract':
+    src, outdir = sys.argv[2], sys.argv[3]
+    m = img_meta(src)
+    for k in ('exif', 'xmp', 'icc'):
+        p = os.path.join(outdir, k + '.bin')
+        if m[k]:
+            open(p, 'wb').write(m[k])
+        elif os.path.exists(p):
+            os.unlink(p)
+    print('exif_len=%d' % (len(m['exif']) if m['exif'] else 0))
+    print('xmp_len=%d' % (len(m['xmp']) if m['xmp'] else 0))
+    print('icc_len=%d' % (len(m['icc']) if m['icc'] else 0))
+    print('has_alpha=%d' % (1 if m['alpha'] else 0))
+    print('width=%d' % m['width'])
+    print('height=%d' % m['height'])
+    sys.exit(0)
+
+if mode == 'img-meta-compare':
+    d1, d2 = sys.argv[2], sys.argv[3]
+    bad = 0; n = 0
+    for fn in sorted(os.listdir(d1)):
+        if not fn.lower().endswith(('.jpg', '.jpeg')):
+            continue
+        p2 = os.path.join(d2, fn)
+        if not os.path.exists(p2):
+            print('MISSING ' + fn); bad += 1; continue
+        a = parse_jpeg_meta(os.path.join(d1, fn)); b = parse_jpeg_meta(p2)
+        n += 1
+        for k in ('exif', 'xmp', 'icc'):
+            if (a[k] or b'') != (b[k] or b''):
+                print('META_MISMATCH %s %s src=%d out=%d' % (fn, k, len(a[k] or b''), len(b[k] or b'')))
+                bad += 1
+        if (a['width'], a['height']) != (b['width'], b['height']):
+            print('DIM_MISMATCH %s' % fn); bad += 1
+    print('COMPARE_OK files=%d' % n if bad == 0 else 'COMPARE_FAIL bad=%d' % bad)
+    sys.exit(0 if bad == 0 else 1)
+
+# ---------------- PDF modes ----------------
+def _get_resources(page):
+    obj = page.obj
+    seen = 0
+    while obj is not None and seen < 64:
+        if '/Resources' in obj:
+            return obj['/Resources']
+        obj = obj.get('/Parent')
+        seen += 1
+    return None
+
+def pdf_preflight(fn):
+    import pikepdf
+    try:
+        pdf = pikepdf.open(fn)
+    except pikepdf.PasswordError:
+        print('SKIP:encrypted'); return 0
+    except Exception as e:
+        print('SKIP:open-error:%s' % str(e).replace('\n', ' ')[:120]); return 0
+    try:
+        pages = list(pdf.pages)
+    except Exception as e:
+        print('SKIP:pages-error:%s' % str(e).replace('\n', ' ')[:100]); return 0
+    if not pages:
+        print('SKIP:no-pages'); return 0
+    if '/AcroForm' in pdf.Root:
+        af = pdf.Root['/AcroForm']
+        if '/Fields' in af and len(af['/Fields']) > 0:
+            print('SKIP:forms'); return 0
+    if '/Outlines' in pdf.Root:
+        print('SKIP:has-outlines'); return 0
+    for idx, page in enumerate(pages, 1):
+        if '/Annots' in page.obj and len(page.obj['/Annots']) > 0:
+            print('SKIP:annotations'); return 0
+        if '/Group' in page.obj:
+            print('SKIP:page-group'); return 0
+        try:
+            ops = pikepdf.parse_content_stream(page)
+        except Exception as e:
+            print('SKIP:content-parse-error'); return 0
+        allowed = {'q', 'Q', 'cm', 'Do'}
+        dos = []
+        for operands, operator in ops:
+            op = str(operator)
+            if op not in allowed:
+                print('SKIP:complex-content-op-%s' % op); return 0
+            if op == 'Do':
+                dos.append(operands)
+        if len(dos) != 1:
+            print('SKIP:image-draw-count-%d' % len(dos)); return 0
+        operands = dos[0]
+        if not operands:
+            print('SKIP:bad-do'); return 0
+        name = operands[0]
+        res = _get_resources(page)
+        if res is None:
+            print('SKIP:no-resources'); return 0
+        if '/Font' in res and len(res['/Font']) > 0:
+            print('SKIP:fonts-resource'); return 0
+        if '/XObject' not in res:
+            print('SKIP:no-xobject'); return 0
+        xobjs = res['/XObject']
+        if name not in xobjs:
+            print('SKIP:xobject-not-found'); return 0
+        xo = xobjs[name]
+        if str(xo.get('/Subtype')) != '/Image':
+            print('SKIP:not-image-xobject'); return 0
+        flt = xo.get('/Filter')
+        if isinstance(flt, pikepdf.Array):
+            filts = [str(x) for x in flt]
+        else:
+            filts = [str(flt)] if flt is not None else []
+        if filts != ['/DCTDecode']:
+            print('SKIP:non-jpeg-image-%s' % ('+'.join(f.str[1:] if hasattr(f,'str') else str(f) for f in filts) or 'none')); return 0
+        if '/SMask' in xo or '/Mask' in xo:
+            print('SKIP:image-mask'); return 0
+        cs = xo.get('/ColorSpace')
+        if str(cs) not in ('/DeviceRGB', '/DeviceGray'):
+            print('SKIP:unsupported-colorspace'); return 0
+        try:
+            if int(xo.get('/BitsPerComponent', 0)) != 8:
+                print('SKIP:unsupported-bpc'); return 0
+        except Exception:
+            print('SKIP:bad-bpc'); return 0
+    xmp = 1 if '/Metadata' in pdf.Root else 0
+    try:
+        dk = len(pdf.docinfo.keys())
+    except Exception:
+        dk = 0
+    print('PREFLIGHT_OK pages=%d xmp=%d docinfo=%d' % (len(pages), xmp, dk))
+    return 0
+
+if mode == 'pdf-preflight':
+    sys.exit(pdf_preflight(sys.argv[2]))
+
+if mode == 'pdf-postprocess':
+    import pikepdf
+    orig_fn, new_fn, out_fn = sys.argv[2], sys.argv[3], sys.argv[4]
+    try:
+        orig = pikepdf.open(orig_fn)
+        new = pikepdf.open(new_fn)
+        if len(orig.pages) != len(new.pages):
+            raise RuntimeError('page-count-mismatch')
+        BOXES = ['/MediaBox', '/CropBox', '/BleedBox', '/TrimBox', '/ArtBox', '/Rotate', '/UserUnit']
+        def copy_geom(k, v):
+            if k == '/Rotate':
+                return int(v)
+            if k == '/UserUnit':
+                return float(v)
+            return pikepdf.Array([float(x) for x in v])
+        def img_dims(pdf, page, name):
+            res = _get_resources(page)
+            xo = res['/XObject'][name]
+            return (int(xo.Width), int(xo.Height))
+        for i, (op, np) in enumerate(zip(orig.pages, new.pages), 1):
+            oops = pikepdf.parse_content_stream(op)
+            nops = pikepdf.parse_content_stream(np)
+            ndos = [o for o in nops if str(o[1]) == 'Do']
+            odos = [o for o in oops if str(o[1]) == 'Do']
+            if len(ndos) != 1 or len(odos) != 1:
+                raise RuntimeError('do-count-page-%d' % i)
+            new_name = ndos[0][0][0]
+            orig_name = odos[0][0][0]
+            if img_dims(orig, op, orig_name) != img_dims(new, np, new_name):
+                raise RuntimeError('image-dims-page-%d' % i)
+            out_ops = []
+            for operands, operator in oops:
+                if str(operator) == 'Do':
+                    out_ops.append(([new_name], operator))
+                else:
+                    out_ops.append((operands, operator))
+            data = pikepdf.unparse_content_stream(out_ops)
+            np.Contents = new.make_stream(data)
+            for k in BOXES:
+                if k in op.obj:
+                    np.obj[k] = copy_geom(k, op.obj[k])
+                elif k in np.obj:
+                    del np.obj[k]
+        # DocInfo: copy all keys from original (or leave empty if original had none)
+        for k in list(new.docinfo.keys()):
+            del new.docinfo[k]
+        for k, v in orig.docinfo.items():
+            new.docinfo[k] = pikepdf.String(str(v))
+        # XMP metadata stream raw bytes
+        if '/Metadata' in orig.Root:
+            stream = new.make_stream(orig.Root['/Metadata'].read_bytes())
+            stream['/Type'] = pikepdf.Name('/Metadata')
+            stream['/Subtype'] = pikepdf.Name('/XML')
+            new.Root['/Metadata'] = stream
+        elif '/Metadata' in new.Root:
+            del new.Root['/Metadata']
+        ver = orig.pdf_version
+        new.save(out_fn, linearize=False, min_version=ver)
+        orig.close(); new.close()
+        # verify output
+        o = pikepdf.open(orig_fn); n = pikepdf.open(out_fn)
+        if len(o.pages) != len(n.pages):
+            raise RuntimeError('verify-pages')
+        if {str(k): str(v) for k, v in o.docinfo.items()} != {str(k): str(v) for k, v in n.docinfo.items()}:
+            raise RuntimeError('verify-docinfo')
+        if ('/Metadata' in o.Root) != ('/Metadata' in n.Root):
+            raise RuntimeError('verify-xmp-presence')
+        if '/Metadata' in o.Root and o.Root.Metadata.read_bytes() != n.Root.Metadata.read_bytes():
+            raise RuntimeError('verify-xmp-bytes')
+        for i, (op, np) in enumerate(zip(o.pages, n.pages), 1):
+            for k in BOXES:
+                ov = [float(x) for x in op.obj[k]] if k in op.obj else None
+                nv = [float(x) for x in np.obj[k]] if k in np.obj else None
+                if ov != nv:
+                    raise RuntimeError('verify-geom-page-%d-%s' % (i, k))
+            oo = pikepdf.parse_content_stream(op)
+            no = pikepdf.parse_content_stream(np)
+            def norm_ops(lst):
+                return [(str(oper), [float(x) if re.match(r'^-?\d+(\.\d+)?$', str(x)) else str(x) for x in ops])
+                        for ops, oper in lst if str(oper) != 'Do']
+            if norm_ops(oo) != norm_ops(no):
+                raise RuntimeError('verify-content-page-%d' % i)
+            od = [o2 for o2 in oo if str(o2[1]) == 'Do']
+            nd = [o2 for o2 in no if str(o2[1]) == 'Do']
+            if len(od) != 1 or len(nd) != 1:
+                raise RuntimeError('verify-do-page-%d' % i)
+            if img_dims(o, op, od[0][0][0]) != img_dims(n, np, nd[0][0][0]):
+                raise RuntimeError('verify-dims-page-%d' % i)
+        print('POSTPROCESS_OK pages=%d' % len(n.pages))
+        sys.exit(0)
+    except Exception as e:
+        print('POSTPROCESS_FAIL %s' % str(e).replace('\n', ' ')[:160])
+        sys.exit(1)
+
+print('UNKNOWN_MODE')
+sys.exit(2)
+PY
+}
+
+# ---------- helpers ----------
+pdf_meta_summary() {
+    local f="$1" line k v out=""
+    while IFS= read -r line; do
+        case "$line" in
+            Title:*|Subject:*|Keywords:*|Author:*|Creator:*|Producer:*|CreationDate:*|ModDate:*)
+                k="${line%%:*}"; v="${line#*:}"; v="${v#"${v%%[![:space:]]*}"}"
+                out+="${out:+|}${k}=${v}" ;;
+        esac
+    done < <(pdfinfo "$f" 2>/dev/null)
+    if pdfinfo "$f" 2>/dev/null | grep -q '^Metadata Stream: *yes'; then
+        local h; h=$(pdfinfo -meta "$f" 2>/dev/null | sha256sum | cut -c1-16)
+        out+="${out:+|}XMP=sha256:${h}"
+    else
+        out+="${out:+|}XMP=0"
+    fi
+    printf '%s' "${out:-none}"
+}
+geom_snapshot() {
+    local f="$1" pages="$2"
+    pdfinfo -f 1 -l "$pages" -box "$f" 2>/dev/null | grep -E '^Page +[0-9]+ '
+}
+fail_pdf() { # file reason
+    local f="$1" reason="$2"
+    echo "FAIL-pdf: $f ($reason)"
+    N_FAIL=$((N_FAIL+1))
+    if [ "$APPLY" = "1" ]; then
+        printf '%s\t%s\t%s\n' "$(date '+%F %T')" "$f" "$reason" >> "$FAIL_LOG"
+    fi
+    report_row FAIL pdf "$f" "${BEFORE_SIZE:-}" "${AFTER_SIZE:-}" "${PAGES:-}" "${PAGE_SIZE:-}" "${ROT:-}" "${BEFORE_MTIME:-}" "${AFTER_MTIME:-}" "${META_BEFORE:-}" "${META_AFTER:-}" "$reason"
+}
+skip_pdf() {
+    local f="$1" reason="$2" quiet="${3:-0}"
+    [ "$quiet" = "1" ] || echo "SKIP-pdf: $f ($reason)"
+    N_SKIP=$((N_SKIP+1))
+    report_row SKIP pdf "$f" "${BEFORE_SIZE:-}" "" "${PAGES:-}" "${PAGE_SIZE:-}" "${ROT:-}" "${BEFORE_MTIME:-}" "" "${META_BEFORE:-}" "" "$reason"
+}
+
+# ---------- PDF ----------
+process_pdf() {
+    local f="$1"
+    BEFORE_SIZE="" AFTER_SIZE="" PAGES="" PAGE_SIZE="" ROT="" BEFORE_MTIME="" AFTER_MTIME="" META_BEFORE="" META_AFTER=""
+    [ -f "$f" ] || return 0
+    BEFORE_SIZE="$(stat -c%s "$f" 2>/dev/null || echo 0)"
+    if [ "$BEFORE_SIZE" -lt "$MIN_SIZE" ]; then N_MIN=$((N_MIN+1)); return 0; fi
+    if [ "$APPLY" = "1" ] && [ -n "${DONE_MAP[$f]:-}" ] && [ "${DONE_MAP[$f]}" = "${BEFORE_SIZE}|$(stat -c %y "$f")" ]; then
+        echo "DONE-log: $f"; N_DONE=$((N_DONE+1))
+        report_row DONE pdf "$f" "$BEFORE_SIZE" "$BEFORE_SIZE" "" "" "" "" "" "" "" "done-log"
+        return 0
+    fi
+    if [ -z "$PYTHON_PDF" ]; then
+        skip_pdf "$f" "pikepdf-unavailable"; return 0
+    fi
+    local pf rc
+    pf="$(pyhelper pdf-preflight "$f" 2>/dev/null)"; rc=$?
+    if [ $rc -ne 0 ] || [ -z "$pf" ]; then pf="SKIP:preflight-error"; fi
+    case "$pf" in
+        SKIP:*)
+            skip_pdf "$f" "${pf#SKIP:}"; return 0 ;;
+        PREFLIGHT_OK*)
+            ;;
+        *)
+            skip_pdf "$f" "preflight-unexpected"; return 0 ;;
+    esac
+    PAGES="$(pdfinfo "$f" 2>/dev/null | awk '/^Pages:/{print $2}')"
+    if ! [[ "$PAGES" =~ ^[0-9]+$ ]] || [ "$PAGES" -lt 1 ]; then
+        skip_pdf "$f" "pdfinfo-failed"; return 0
+    fi
+    if [ -n "$(pdftotext "$f" - 2>/dev/null | tr -d '[:space:]')" ]; then
+        skip_pdf "$f" "has-text"; return 0
+    fi
+    if command -v pdffonts >/dev/null 2>&1; then
+        if pdffonts "$f" 2>/dev/null | tail -n +3 | grep -q .; then
+            skip_pdf "$f" "has-fonts"; return 0
+        fi
+    fi
+    local ilist
+    ilist="$(pdfimages -list "$f" 2>/dev/null | tail -n +3)"
+    local imgcount enccheck
+    imgcount="$(printf '%s\n' "$ilist" | grep -c . || true)"
+    enccheck="$(printf '%s\n' "$ilist" | awk 'NF{ if ($3!="image" || $9!="jpeg") bad=1 } END{ print bad+0 }')"
+    if [ "$imgcount" != "$PAGES" ] || [ "$enccheck" != "0" ]; then
+        skip_pdf "$f" "pdfimages-not-pure-jpeg-pages"; return 0
+    fi
+    PAGE_SIZE="$(pdfinfo "$f" 2>/dev/null | sed -n 's/^Page size: *//p' | head -1 | tr -d ' ' | sed 's/pts$/pts/')"
+    ROT="$(pdfinfo "$f" 2>/dev/null | awk -F': *' '/^Page rot:/{print $2}' | head -1)"
+    BEFORE_MTIME="$(stat -c %y "$f")"
+    META_BEFORE="$(pdf_meta_summary "$f")"
+
+    if [ "$APPLY" != "1" ]; then
+        echo "PLAN-pdf: $f (pages=$PAGES, size=$(numfmt --to=iec "$BEFORE_SIZE"), q=$PDF_Q, $PAGE_SIZE, rot=$ROT)"
+        N_PLAN=$((N_PLAN+1))
+        report_row PLAN pdf "$f" "$BEFORE_SIZE" "" "$PAGES" "$PAGE_SIZE" "$ROT" "$BEFORE_MTIME" "" "$META_BEFORE" "" "jpeg-q$PDF_Q"
+        return 0
+    fi
+
+    local work
+    work="$(mktemp -d "$TMP_BASE/asc.XXXXXX")" || { fail_pdf "$f" "mktemp-failed"; return 1; }
+    local ok=0 reason="" new_size=""
+    touch -r "$f" "$work/mtime.ref" || { fail_pdf "$f" "mtime-ref-failed"; rm -r "$work"; return 1; }
+    geom_snapshot "$f" "$PAGES" > "$work/geom.before"
+    if ! pdfimages -j "$f" "$work/src" >/dev/null 2>"$work/pdfimages.err"; then
+        reason="pdfimages-failed"; fail_pdf "$f" "$reason"; rm -r "$work"; return 1
+    fi
+    local srcs=("$work"/src-*.jpg)
+    if [ ! -e "${srcs[0]:-}" ] || [ "${#srcs[@]}" -ne "$PAGES" ]; then
+        reason="extracted-page-count-${#srcs[@]}-vs-$PAGES"; fail_pdf "$f" "$reason"; rm -r "$work"; return 1
+    fi
+    mkdir -p "$work/enc"
+    local i out pids=()
+    for i in "${!srcs[@]}"; do
+        out="$work/enc/$(basename "${srcs[$i]}")"
+        ( magick "${srcs[$i]}" -quality "$PDF_Q" -sampling-factor 4:2:0 -interlace JPEG -define jpeg:optimize-coding=true "$out" >/dev/null 2>"$out.err" ) &
+        pids+=($!)
+        while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n 2>/dev/null || true; done
+    done
+    wait 2>/dev/null || true
+    local outs=("$work/enc"/src-*.jpg)
+    local allok=1
+    for out in "${outs[@]}"; do [ -s "$out" ] || allok=0; done
+    if [ "$allok" != "1" ] || [ ! -e "${outs[0]:-}" ] || [ "${#outs[@]}" -ne "$PAGES" ]; then
+        reason="jpeg-reencode-failed"; fail_pdf "$f" "$reason"; rm -r "$work"; return 1
+    fi
+    # page JPEG metadata must be preserved verbatim (EXIF/XMP/ICC)
+    local cmp
+    cmp="$(pyhelper img-meta-compare "$work" "$work/enc" 2>/dev/null)" || true
+    case "$cmp" in
+        COMPARE_OK*) ;;
+        *) reason="page-jpeg-meta-changed"; fail_pdf "$f" "$reason"; rm -r "$work"; return 1 ;;
+    esac
+    printf '%s\0' "${outs[@]}" > "$work/list.nul"
+    if ! img2pdf --from-file "$work/list.nul" --rotation none --nodate --engine internal -o "$work/rebuilt.pdf" >/dev/null 2>"$work/img2pdf.err"; then
+        reason="img2pdf-failed"; fail_pdf "$f" "$reason"; rm -r "$work"; return 1
+    fi
+    local pp
+    pp="$(pyhelper pdf-postprocess "$f" "$work/rebuilt.pdf" "$work/final.pdf" 2>&1)" || true
+    case "$pp" in
+        POSTPROCESS_OK*) ;;
+        *) reason="postprocess-failed:${pp#POSTPROCESS_FAIL }"; fail_pdf "$f" "$reason"; rm -r "$work"; return 1 ;;
+    esac
+    # ---- verification ----
+    local np
+    np="$(pdfinfo "$work/final.pdf" 2>/dev/null | awk '/^Pages:/{print $2}')"
+    if [ "$np" != "$PAGES" ]; then
+        reason="verify-pages-$np-vs-$PAGES"; fail_pdf "$f" "$reason"; rm -r "$work"; return 1
+    fi
+    geom_snapshot "$work/final.pdf" "$PAGES" > "$work/geom.after"
+    if ! diff -q "$work/geom.before" "$work/geom.after" >/dev/null 2>&1; then
+        reason="verify-geometry-changed"; fail_pdf "$f" "$reason"; rm -r "$work"; return 1
+    fi
+    META_AFTER="$(pdf_meta_summary "$work/final.pdf")"
+    if [ "$META_AFTER" != "$META_BEFORE" ]; then
+        reason="verify-metadata-changed"; fail_pdf "$f" "$reason"; rm -r "$work"; return 1
+    fi
+    local il2 n2 bad2
+    il2="$(pdfimages -list "$work/final.pdf" 2>/dev/null | tail -n +3)"
+    n2="$(printf '%s\n' "$il2" | grep -c . || true)"
+    bad2="$(printf '%s\n' "$il2" | awk 'NF{ if ($3!="image" || $9!="jpeg") bad=1 } END{ print bad+0 }')"
+    if [ "$n2" != "$PAGES" ] || [ "$bad2" != "0" ]; then
+        reason="verify-page-images-changed"; fail_pdf "$f" "$reason"; rm -r "$work"; return 1
+    fi
+    if ! pdftoppm -f 1 -l 1 -r 72 -png "$work/final.pdf" "$work/render" >/dev/null 2>&1; then
+        reason="verify-render-failed"; fail_pdf "$f" "$reason"; rm -r "$work"; return 1
+    fi
+    local rimg="${work}/render-1.png"
+    [ -f "$rimg" ] || rimg="$(ls "$work"/render-*.png 2>/dev/null | head -1)"
+    local rinfo
+    rinfo="$(identify -format '%w %h %[fx:mean]' "$rimg" 2>/dev/null || true)"
+    if [ -z "$rinfo" ]; then
+        reason="verify-render-unreadable"; fail_pdf "$f" "$reason"; rm -r "$work"; return 1
+    fi
+    local rw rh rmean
+    read -r rw rh rmean <<< "$rinfo"
+    if [ "${rw:-0}" -le 0 ] || [ "${rh:-0}" -le 0 ] || awk -v m="${rmean:-0}" 'BEGIN{exit !(m<=0)}' 2>/dev/null; then
+        reason="verify-render-blank"; fail_pdf "$f" "$reason"; rm -r "$work"; return 1
+    fi
+    new_size="$(stat -c%s "$work/final.pdf")"
+    AFTER_SIZE="$new_size"
+    if [ "$new_size" -ge "$BEFORE_SIZE" ]; then
+        echo "SKIP-pdf: $f (not-smaller orig=$(numfmt --to=iec "$BEFORE_SIZE") new=$(numfmt --to=iec "$new_size"))"
+        N_SKIP=$((N_SKIP+1))
+        report_row SKIP pdf "$f" "$BEFORE_SIZE" "$new_size" "$PAGES" "$PAGE_SIZE" "$ROT" "$BEFORE_MTIME" "$BEFORE_MTIME" "$META_BEFORE" "$META_AFTER" "not-smaller"
+        rm -r "$work"; return 0
+    fi
+    # ---- atomic replace with backup & rollback ----
+    local dst_tmp="$f.tmp.$$" bak="$f.origbak.$$"
+    if ! cp "$work/final.pdf" "$dst_tmp"; then
+        rm -f "$dst_tmp"; fail_pdf "$f" "place-copy-failed"; rm -r "$work"; return 1
+    fi
+    if [ "$(stat -c%s "$dst_tmp" 2>/dev/null || echo 0)" != "$new_size" ]; then
+        rm -f "$dst_tmp"; fail_pdf "$f" "place-size-mismatch"; rm -r "$work"; return 1
+    fi
+    chmod --reference="$f" "$dst_tmp" 2>/dev/null || true
+    touch -r "$work/mtime.ref" "$dst_tmp" 2>/dev/null || true
+    if mv -f "$f" "$bak" 2>/dev/null && mv -f "$dst_tmp" "$f" 2>/dev/null; then
+        # verify placed file
+        local placed_size placed_mtime
+        placed_size="$(stat -c%s "$f" 2>/dev/null || echo 0)"
+        touch -r "$work/mtime.ref" "$f" 2>/dev/null || true
+        placed_mtime="$(stat -c %y "$f" 2>/dev/null || true)"
+        if [ "$placed_size" = "$new_size" ] && [ "$placed_mtime" = "$BEFORE_MTIME" ]; then
+            rm -f "$bak"
+            ok=1
+        else
+            # rollback
+            rm -f "$f"
+            mv -f "$bak" "$f" 2>/dev/null || true
+            reason="place-verify-failed-rollback"
+            fail_pdf "$f" "$reason"; rm -r "$work"; return 1
+        fi
+    else
+        # restore if original moved away
+        [ -f "$f" ] || { [ -f "$bak" ] && mv -f "$bak" "$f" 2>/dev/null; }
+        rm -f "$dst_tmp"
+        reason="place-mv-failed"; fail_pdf "$f" "$reason"; rm -r "$work"; return 1
+    fi
+    AFTER_MTIME="$(stat -c %y "$f")"
+    META_AFTER="$(pdf_meta_summary "$f")"
+    local saved=$((BEFORE_SIZE-new_size)) pct
+    pct="$(awk -v o="$BEFORE_SIZE" -v n="$new_size" 'BEGIN{ if(o>0) printf "%.1f", (o-n)*100/o; else print "0.0" }')"
+    echo "OK-pdf: $f pages=$PAGES orig=$(numfmt --to=iec "$BEFORE_SIZE") new=$(numfmt --to=iec "$new_size") saved=$(numfmt --to=iec "$saved") ($pct%)"
+    N_OK=$((N_OK+1)); ORIG_BYTES=$((ORIG_BYTES+BEFORE_SIZE)); NEW_BYTES=$((NEW_BYTES+new_size))
+    DONE_MAP["$f"]="${new_size}|$(stat -c %y "$f")"
+    printf 'pdf\t%s\t%s\t%s\n' "$f" "$new_size" "$(stat -c %y "$f")" >> "$DONE_LOG"
+    report_row OK pdf "$f" "$BEFORE_SIZE" "$new_size" "$PAGES" "$PAGE_SIZE" "$ROT" "$BEFORE_MTIME" "$AFTER_MTIME" "$META_BEFORE" "$META_AFTER" "jpeg-q$PDF_Q"
+    rm -r "$work"
+    return 0
+}
+
+# ---------- image ----------
+process_image() {
+    local f="$1"
+    local dir name base target orig_size
+    orig_size="$(stat -c%s "$f" 2>/dev/null || echo 0)"
+    if [ "$orig_size" -lt "$MIN_SIZE" ]; then N_MIN=$((N_MIN+1)); return 0; fi
+    dir="$(dirname "$f")"; name="$(basename "$f")"; base="${name%.*}"; target="$dir/$base.avif"
+    if [ -e "$target" ]; then
+        echo "SKIP-image: $f (avif-exists)"; N_SKIP=$((N_SKIP+1))
+        report_row SKIP image "$f" "$orig_size" "" "" "" "" "$(stat -c %y "$f")" "" "" "" "avif-exists"
+        return 0
+    fi
+    local info fmt w h
+    info="$(identify -format '%m %w %h' "$f" 2>/dev/null || true)"
+    if [ -z "$info" ]; then
+        echo "SKIP-image: $f (decode-error)"; N_SKIP=$((N_SKIP+1))
+        report_row SKIP image "$f" "$orig_size" "" "" "" "" "$(stat -c %y "$f")" "" "" "" "decode-error"
+        return 0
+    fi
+    read -r fmt w h <<< "$info"
+    local bmtime; bmtime="$(stat -c %y "$f")"
+    if [ "$APPLY" != "1" ]; then
+        echo "PLAN-image: $f (${w}x${h}, $fmt, $(numfmt --to=iec "$orig_size") -> avif q=$IMAGE_Q)"
+        N_PLAN=$((N_PLAN+1))
+        report_row PLAN image "$f" "$orig_size" "" "" "" "" "$bmtime" "" "" "" "avif-q$IMAGE_Q"
+        return 0
+    fi
+    local work tmp="$TMP_BASE/.asc-img.$$.avif"
+    work="$(mktemp -d "$TMP_BASE/ascimg.XXXXXX")" || return 1
+    rm -f "$tmp"
+    local exif_len=0 xmp_len=0 icc_len=0 has_alpha=0 mw=0 mh=0 mline
+    while IFS= read -r mline; do
+        case "$mline" in
+            exif_len=*) exif_len="${mline#*=}" ;;
+            xmp_len=*) xmp_len="${mline#*=}" ;;
+            icc_len=*) icc_len="${mline#*=}" ;;
+            has_alpha=*) has_alpha="${mline#*=}" ;;
+        esac
+    done < <(pyhelper img-meta-extract "$f" "$work" 2>/dev/null || true)
+    local meta_args=()
+    [ "$exif_len" -gt 0 ] && meta_args+=(--exif "$work/exif.bin")
+    [ "$xmp_len" -gt 0 ] && meta_args+=(--xmp "$work/xmp.bin")
+    [ "$icc_len" -gt 0 ] && meta_args+=(--icc "$work/icc.bin")
+    if ! avifenc -q "$IMAGE_Q" --qalpha "$IMAGE_Q" --jobs "$JOBS" --codec svt --speed 6 "${meta_args[@]}" "$f" "$tmp" >/dev/null 2>"$work/enc.err" || [ ! -s "$tmp" ]; then
+        rm -f "$tmp"
+        if ! avifenc -q "$IMAGE_Q" --qalpha "$IMAGE_Q" --jobs "$JOBS" --codec aom "${meta_args[@]}" "$f" "$tmp" >/dev/null 2>>"$work/enc.err" || [ ! -s "$tmp" ]; then
+            rm -f "$tmp"; echo "FAIL-image: $f (encode-failed)"; N_FAIL=$((N_FAIL+1))
+            [ "$APPLY" = "1" ] && printf '%s\t%s\t%s\n' "$(date '+%F %T')" "$f" "image-encode-failed" >> "$FAIL_LOG"
+            report_row FAIL image "$f" "$orig_size" "" "" "" "" "$bmtime" "" "" "" "encode-failed"
+            rm -r "$work"; return 1
+        fi
+    fi
+    local ainfo
+    ainfo="$(avifdec --info "$tmp" 2>/dev/null || true)"
+    local aw ah okv=1; aw="$(printf '%s\n' "$ainfo" | sed -n 's/.*Resolution *: *\([0-9]*\)x\([0-9]*\).*/\1/p' | head -1)"
+    ah="$(printf '%s\n' "$ainfo" | sed -n 's/.*Resolution *: *[0-9]*x\([0-9]*\).*/\1/p' | head -1)"
+    [ "$aw" = "$w" ] && [ "$ah" = "$h" ] || okv=0
+    local exp_alpha="Absent"
+    [ "$has_alpha" = "1" ] && exp_alpha="Present"
+    if [ "$has_alpha" = "1" ]; then
+        printf '%s\n' "$ainfo" | grep -q 'Alpha *: *Absent' && okv=0
+    else
+        printf '%s\n' "$ainfo" | grep -q 'Alpha *: *Absent' || okv=0
+    fi
+    local mlabel mlen got
+    for spec in "ICC:ICC Profile:$icc_len" "XMP:XMP Metadata:$xmp_len" "EXIF:Exif Metadata:$exif_len"; do
+        mlabel="${spec%%:*}"; local rest="${spec#*:}"; local label="${rest%:*}"; mlen="${rest##*:}"
+        got="$(printf '%s\n' "$ainfo" | sed -n "s/.*$label *: *Present (\([0-9]*\) bytes).*/\1/p" | head -1)"
+        if [ "$mlen" -gt 0 ]; then
+            [ "$got" = "$mlen" ] || { okv=0; echo "    meta-mismatch $mlabel src=$mlen avif=${got:-none}"; }
+        else
+            [ -z "$got" ] || okv=0
+        fi
+    done
+    if [ "$okv" != "1" ]; then
+        rm -f "$tmp"; echo "SKIP-image: $f (verify-failed)"; N_SKIP=$((N_SKIP+1))
+        report_row SKIP image "$f" "$orig_size" "" "" "" "" "$bmtime" "" "" "" "verify-failed"
+        rm -r "$work"; return 0
+    fi
+    if ! avifdec "$tmp" "$work/probe.png" >/dev/null 2>&1 || [ ! -s "$work/probe.png" ]; then
+        rm -f "$tmp"; echo "SKIP-image: $f (decode-verify-failed)"; N_SKIP=$((N_SKIP+1))
+        report_row SKIP image "$f" "$orig_size" "" "" "" "" "$bmtime" "" "" "" "decode-verify-failed"
+        rm -r "$work"; return 0
+    fi
+    local new_size; new_size="$(stat -c%s "$tmp")"
+    if [ "$new_size" -ge "$orig_size" ]; then
+        rm -f "$tmp"; echo "SKIP-image: $f (not-smaller orig=$(numfmt --to=iec "$orig_size") new=$(numfmt --to=iec "$new_size"))"
+        N_SKIP=$((N_SKIP+1))
+        report_row SKIP image "$f" "$orig_size" "$new_size" "" "" "" "$bmtime" "$bmtime" "" "" "not-smaller"
+        rm -r "$work"; return 0
+    fi
+    local dst_tmp="$target.tmp.$$"
+    if ! cp "$tmp" "$dst_tmp"; then
+        rm -f "$tmp" "$dst_tmp"; echo "FAIL-image: $f (place-copy-failed)"; N_FAIL=$((N_FAIL+1))
+        report_row FAIL image "$f" "$orig_size" "" "" "" "" "$bmtime" "" "" "" "place-copy-failed"; rm -r "$work"; return 1
+    fi
+    chmod --reference="$f" "$dst_tmp" 2>/dev/null || true
+    touch -r "$f" "$dst_tmp" 2>/dev/null || true
+    if [ "$(stat -c%s "$dst_tmp" 2>/dev/null || echo 0)" = "$new_size" ] && mv -f "$dst_tmp" "$target"; then
+        touch -r "$f" "$target" 2>/dev/null || true
+        local tmtime; tmtime="$(stat -c %y "$target")"
+        if [ "$tmtime" = "$bmtime" ]; then
+            rm -f "$f" "$tmp"
+            local am bmeta="" ameta=""
+            bmeta="exif=$exif_len,xmp=$xmp_len,icc=$icc_len,alpha=$has_alpha"
+            ameta="$(printf '%s\n' "$ainfo" | awk -F': ' '/ICC Profile|XMP Metadata|Exif Metadata|Alpha/{gsub(/^ +/,"",$2); printf "%s;", $2}')"
+            echo "OK-image: $f -> $target orig=$(numfmt --to=iec "$orig_size") new=$(numfmt --to=iec "$new_size")"
+            N_OK=$((N_OK+1)); ORIG_BYTES=$((ORIG_BYTES+orig_size)); NEW_BYTES=$((NEW_BYTES+new_size))
+            report_row OK image "$f" "$orig_size" "$new_size" "" "" "" "$bmtime" "$(stat -c %y "$target")" "$bmeta" "$ameta" "avif-q$IMAGE_Q"
+            rm -r "$work"; return 0
+        else
+            rm -f "$target" "$dst_tmp"
+            echo "FAIL-image: $f (mtime-verify-failed)"; N_FAIL=$((N_FAIL+1))
+            report_row FAIL image "$f" "$orig_size" "" "" "" "" "$bmtime" "" "" "" "mtime-verify-failed"; rm -r "$work"; return 1
+        fi
+    else
+        rm -f "$dst_tmp" "$tmp"
+        echo "FAIL-image: $f (place-failed)"; N_FAIL=$((N_FAIL+1))
+        report_row FAIL image "$f" "$orig_size" "" "" "" "" "$bmtime" "" "" "" "place-failed"; rm -r "$work"; return 1
+    fi
+}
+
+# ---------- discover ----------
+mapfile -d '' FILES < <("$PYTHON" - "$ONLY" "${PRUNE[@]}" -- "${PATHS[@]}" <<'PY'
+import os, sys
+only = sys.argv[1]
+args = sys.argv[2:]
+if '--' in args:
+    sep = args.index('--'); prune = set(args[:sep]); paths = args[sep+1:]
+else:
+    prune = set(); paths = args
+IMG = {'.jpg', '.jpeg', '.jpe', '.jfif', '.png'}
+PDF = {'.pdf'}
+def want(fn):
+    ext = os.path.splitext(fn)[1].lower()
+    if only == 'images': return ext in IMG
+    if only == 'pdf': return ext in PDF
+    return ext in IMG or ext in PDF
+def emit(p):
+    sys.stdout.buffer.write((p + '\0').encode('utf-8', 'surrogateescape'))
+for p in paths:
+    ap = os.path.abspath(p)
+    if os.path.isfile(ap):
+        if want(ap): emit(ap)
+    elif os.path.isdir(ap):
+        for root, dirs, files in os.walk(ap, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if d not in prune)
+            for fn in sorted(files):
+                if want(fn): emit(os.path.join(root, fn))
+PY
+)
+
+TOTAL=${#FILES[@]}
+if [ "$APPLY" = "1" ]; then
+    echo "===== archive-scan-compress APPLY: $(date) files=$TOTAL ====="
+else
+    echo "===== archive-scan-compress DRY-RUN: $(date) files=$TOTAL (no files modified) ====="
+fi
+echo "模式: $([ "$APPLY" = "1" ] && echo APPLY || echo dry-run) | 仅: ${ONLY:-both} | jobs=$JOBS | image_q=$IMAGE_Q pdf_q=$PDF_Q | min_size=$MIN_SIZE"
+
+for f in "${FILES[@]}"; do
+    low="${f,,}"
+    case "$low" in
+        *.pdf) if [ "$ONLY" != "images" ]; then process_pdf "$f"; fi ;;
+        *.jpg|*.jpeg|*.jpe|*.jfif|*.png) if [ "$ONLY" != "pdf" ]; then process_image "$f"; fi ;;
+    esac
+done
+
+echo "===== 完成: $(date) ====="
+echo "合计=$TOTAL 成功=$N_OK 跳过=$N_SKIP 失败=$N_FAIL 已完成=$N_DONE 计划=$N_PLAN 低于min-size忽略=$N_MIN"
+[ "$APPLY" = "1" ] && echo "压缩成功合计: $(numfmt --to=iec "$ORIG_BYTES") -> $(numfmt --to=iec "$NEW_BYTES") 节省 $(numfmt --to=iec $((ORIG_BYTES-NEW_BYTES)))"
+[ -n "$REPORT" ] && echo "报告: $REPORT"
+exit 0
