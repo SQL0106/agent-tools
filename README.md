@@ -20,7 +20,7 @@ Everything is a single-file CLI (POSIX sh / bash / Python 3 standard library) wi
 | `mcpctl` | Enable/disable Claude Code user-level MCP servers (active ↔ parked) | `mcpctl --help` |
 | `oc-update` | Update opencode itself and its plugins (handles both npm global and standalone binary installs) | `oc-update --help` |
 | `oc-pair` | Generate local / LAN / public IPv6 pairing links for the opencode server | `oc-pair --help` |
-| `dsh-pair` | Pair with DeepSeek Harness WebUI: start/check `dsh-web`, verify the LAN/IPv6 relay, print tokenized links | `dsh-pair --help` |
+| `dsh-pair` | Pair with DeepSeek Harness WebUI: start/restart `dsh-web`, warn on missing relay listeners, print verified tokenized links | `dsh-pair --help` |
 | `net-verify` | Local network configuration self-check (TUN/mihomo selector/DNS/mirror HTTP); `--quiet` works with a timer | [docs/net-verify.md](docs/net-verify.md) |
 
 `androidctl` / `apkcap` / `capdb` live in separate repositories and are not part of this one. Third-party tools (pnpm/uv/nmap etc.) are not vendored either.
