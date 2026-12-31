@@ -26,12 +26,16 @@ Bring `~/agent-tools` into full sync with GitHub `origin/master` with a clean wo
 
 ## Verification evidence (subagent-measured)
 
-- `git status -sb` after push:
+- `git status -sb` → `## master...origin/master` (clean).
+- `git rev-parse HEAD` and `git rev-parse origin/master` identical after each push.
+- `bash ~/.agent-memory/tools/memsync.sh` → rc=0, no WARN/SKIP:
   ```
-  ## master...origin/master
+  .agent-memory    OK    up to date (ahead 0 / behind 0)
+  agent-tools      OK    up to date (ahead 0 / behind 0)
+  tools-install    OK    bin/skill symlinks synced
+  rules-install    OK    symlinks synced
+  rules-check      OK    shared rules symlinks consistent
   ```
-- `git rev-parse HEAD` == `git rev-parse origin/master` (see final output in closure message).
-- `bash ~/.agent-memory/tools/memsync.sh` run after push: no WARN/SKIP; agent-tools and `.agent-memory` both up to date (see closure output).
 
 ## Unresolved / Next steps
 
