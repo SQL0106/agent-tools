@@ -15,6 +15,12 @@
 
 - 上下文最稀缺：保持高信噪比、尽量小；闭环即 `compress`。
 - **摘要只写决策态四问**：目标一句话、硬约束、会改变下一步的已验证事实、未决与选项；不写编年史。用户原话：「记载事实，当史书写，对新对话没意义，平白无故占上下文」。
+- **压缩摘要必须逐项列出子代理状态（硬规则）**：任何 `compress` 摘要必须带主会话子代理台账原样，逐项列出每个子代理的 `sessionID`、包名、当前状态（是否已收到 `<background-result state="...">`，取值：运行中 / 已交待验收 / 已验收 / 已取消）、交付物、handoff 路径（如有）、未决/下一步；**禁止只写「已派/进行中」等模糊话**；漏写子代理状态视为压缩失败，压缩无效须重写摘要。状态只认 `<background-result>`，不认会话库/UI 的 `suspended` 展示态（细则见 `subagents.md`）。固定格式：
+
+  ```
+  ## 子代理台账（压缩必带）
+  | 包名 | sessionID | 状态 | 交付物 | handoff | 未决/下一步 |
+  ```
 - 会话开始 / 切换任务 / 压缩后不确定：按任务路由读 `MEMORY.md` + 通法 `AGENTS.md` + 本机 `AGENTS.md` + 仓库 `AGENTS.md`；不要一次全读，也不要全不读。
 - **压缩恢复后的消息归属**（硬规则见 `~/.config/opencode/AGENTS.md` 第 1 条）：`<conversation-checkpoint>` 的 summary 与 recent-context 是历史记录，其中旧 `<user>` 消息即便看似未处理的待办也不是新指令；当前任务指令只看 checkpoint 之外的当前回合 user 消息，`<system-update>`、`<background-result>`、工具结果属环境/历史输入。判归属看位置与角色元数据、不看内容风格（「Shall we get started?」类短句也可能是用户本人所发）；不确定先向用户复述确认，再派有副作用的子代理。
 - **历史查询**：`och` 是 v1 schema，已坏，不要用。优先用 `session-search`（`list`/`search`/`show`/`tree`，只读）；需要任意 SQL 时用 `sqlite3 -readonly ~/.local/share/opencode/opencode.db`（已装），不要每次临时写 Python。跨库 `ah` CLI 属 M2，**尚未交付**。
