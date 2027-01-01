@@ -40,8 +40,22 @@ Exit codes: `0` success; `1` service error, timeout, unreachable service, or no 
   `all_proxy`, `ftp_proxy`, `NO_PROXY`, and uppercase variants) unset and under `timeout`, so a
   broken proxy cannot misreport a running service as `stopped` or hang the script. `curl` probes
   use `--noproxy '*'`.
-- Reachability probes hit only the service HTTP root. They confirm that an address answers
-  (`200`, `401`, or `403`) but do not validate or consume the one-time token.
+- Reachability probes request only the service HTTP root (`/`). They confirm that an address
+  answers (`200`, `401`, or `403`) but never request `/auth/connect/<token>`, so they do not
+  validate or consume the one-time token. The token is never passed to `curl` or included in
+  any probe URL; it is only used to build the printed link rows.
+- Each invocation requests exactly one fresh token from `opencode pair`. Every printed row
+  shares that single token, so opening any one link consumes the token for the whole run;
+  opening a second row from the same output returns "expired or already used". The token
+  expires after the lifetime reported by `opencode pair` (5 minutes for opencode v2.5.1).
+  The closing note records when the links were generated and that parsed lifetime, so a
+  stale link left in terminal scrollback is easy to spot.
+- If a browser reports `This pairing link expired or was already used. Run "opencode pair" to
+  get a new one`, rerun `oc-pair` and open the fresh link immediately. Common causes are a
+  link from an earlier run (past the 5-minute lifetime), a link already opened once
+  (including another address row from the same run), or a `--mask` URL (redacted token,
+  never valid for access). This is opencode's single-use pairing design, not a probe
+  consuming the token.
 - Only one loopback link is printed, using the `localhost` hostname (the same listener as
   `127.0.0.1`; browsers may treat the two names as different sites/storage), so there is no
   separate `127.0.0.1` / `Local` line.
@@ -68,4 +82,6 @@ Exit codes: `0` success; `1` service error, timeout, unreachable service, or no 
 dependency preflight, proxy isolation, read-only `--local`, single loopback link
 (`localhost`, no `Local` duplicate), emoji labels with interface names, `--mask`,
 zero-link/token-parse failures, timeouts, `service set` failure, and `wait_up` listener checks
-using PATH stubs only; it never calls the real service or network.
+using PATH stubs only; it never calls the real service or network. It also asserts that
+`opencode pair` is invoked exactly once per run, that no probe URL contains `/auth/connect/`
+or the token, and that the parsed token lifetime is printed.

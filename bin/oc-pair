@@ -12,8 +12,8 @@
 # version, and it does not filter out fake-ip interfaces; this script therefore takes only
 # the one-time token from it and rebuilds links from the real NICs and actual listener families.
 #
-# Reachability probes only check that the service HTTP root answers on an address; they do
-# not validate or consume the one-time pairing token.
+# Reachability probes only request the service HTTP root on each address; they never touch
+# /auth/connect/<token>, so they cannot validate or consume the one-time pairing token.
 set -uo pipefail
 
 EXPOSE="::"          # on Linux "::" = dual-stack (accepts both IPv4 and IPv6)
@@ -58,9 +58,12 @@ Exit status:
   1  service error, timed out, unreachable, or no verified link
   2  invalid or conflicting command-line options
 
-Note: reachability probes check that the service HTTP root answers on each
-address; they do not validate or consume the one-time pairing token. --mask
-prints a redacted token (not usable for access).
+Note: each run requests one fresh single-use token from 'opencode pair' and
+builds every link from it; all rows share that token, so opening one link uses
+up the others from the same run. Links expire after the server lifetime
+(5 minutes for opencode v2.5.1). Reachability probes request only the service
+HTTP root and never touch /auth/connect/<token>, so they do not consume the
+token. --mask prints a redacted token (not usable for access).
 EOF
 }
 
@@ -303,9 +306,15 @@ set_once() {           # $1=varname $2=value (keep the first entry per category)
   printf -v "$n" '%s' "$2"
 }
 
-reachable() {          # $1=url root-path probe (does not consume the one-time token)
+root_of() {            # $1=addr $2=port → HTTP root URL (never includes the token)
+  case "$1" in
+    *:*) printf 'http://[%s]:%s/' "$1" "$2" ;;
+    *)   printf 'http://%s:%s/' "$1" "$2" ;;
+  esac
+}
+
+reachable() {          # $1=root URL; probes only the HTTP root, never /auth/connect/*
   local u="$1" code
-  u=${u%/auth/connect/*}/
   # --noproxy keeps ambient proxy settings out of the probe. Any HTTP response
   # from the service counts as reachable (200 on the root page, 401/403 auth
   # challenge); connection failures (000) and other statuses are rejected.
@@ -345,7 +354,8 @@ print_link_lines() {
 }
 
 print_links() {
-  local out token rc port cur ch lan4 lan6 pub4 pub6 ts4 ts6 cel4 cel6 lh found=0 v line shown_line addrs
+  local out token rc port cur ch lan4 lan6 pub4 pub6 ts4 ts6 cel4 cel6 lh found=0 v shown_line addrs
+  local generated_at ttl_minutes
   local if_lan4="" if_lan6="" if_pub4="" if_pub6="" if_ts4="" if_ts6="" if_cel4="" if_cel6=""
   LINK_LABELS=()
   LINK_URLS=()
@@ -359,12 +369,15 @@ print_links() {
     fi
     return 1
   fi
+  generated_at=$(date '+%Y-%m-%d %H:%M:%S %Z')
   token=$(printf '%s\n' "$out" | grep -oE '/auth/connect/[A-Za-z0-9_-]+' | head -1 | sed 's#.*/##')
   if [ -z "$token" ]; then
     warn "could not parse a pairing token from 'opencode pair' output (format may have changed)"
     printf '%s\n' "$out" >&2
     return 1
   fi
+  ttl_minutes=$(printf '%s\n' "$out" | grep -oE 'expire in [0-9]+ minutes?' | head -1 | grep -oE '[0-9]+')
+  [ -n "$ttl_minutes" ] || ttl_minutes=5
   if ! query_status; then
     if [ "$STATUS_STATE" = "down" ]; then
       err "service not running: opencode service start"
@@ -388,8 +401,7 @@ print_links() {
   # single loopback link under the localhost hostname (browsers may treat localhost
   # and 127.0.0.1 as different sites/storage; both address the same local listener)
   if has_v4 "$port"; then
-    line=$(link_of localhost "$port" "$token")
-    if reachable "$line"; then
+    if reachable "$(root_of localhost "$port")"; then
       set_once lh "$(link_of localhost "$port" "$shown")"
     fi
   fi
@@ -403,8 +415,7 @@ print_links() {
     case "$addr" in *:*) fam=6 ;; *) fam=4 ;; esac
     [ "$fam" = 4 ] && ! has_v4 "$port" && continue
     [ "$fam" = 6 ] && ! has_v6 "$port" && continue
-    line=$(link_of "$addr" "$port" "$token")
-    reachable "$line" || continue
+    reachable "$(root_of "$addr" "$port")" || continue
     shown_line=$(link_of "$addr" "$port" "$shown")
     case "$iface" in
       ccmni*|rmnet*|wwan*|pdp*|clat*) set_once "cel$fam" "$shown_line"; set_once "if_cel$fam" "$iface"; continue ;;
@@ -447,7 +458,7 @@ print_links() {
     print_link_lines
   fi
   say
-  say "One-time links; open within 5 minutes, rerun oc-pair after they expire."
+  say "One-time links generated at ${generated_at}; all rows share one token and expire in ${ttl_minutes} minutes. Open one now; rerun oc-pair if a link is expired or already used."
   if [ "$found" -eq 0 ]; then
     warn "no reachable link passed verification"
     return 1

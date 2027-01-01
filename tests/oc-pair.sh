@@ -113,6 +113,7 @@ if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q '^Usage: oc-pair' \
   && printf '%s\n' "$out" | grep -q -- '--v4' \
   && printf '%s\n' "$out" | grep -q -- '--mask' \
   && printf '%s\n' "$out" | grep -q -- '-h, --help' \
+  && printf '%s\n' "$out" | grep -q 'never touch' \
   && ! printf '%s\n' "$out" | grep -qE 'set -uo pipefail|^EXPOSE=|^LOOP=|OC_PAIR_TIMEOUT='; then
   ok "--help prints usage without leaking code"
 else
@@ -166,6 +167,8 @@ if [ "$rc" -eq 0 ] \
   && printf '%s' "$out" | grep -q '^🏠 LAN IPv4 (wlan0)  ' \
   && printf '%s' "$out" | grep -q '^🌍 Public IPv6 (wlan0)  ' \
   && printf '%s' "$out" | grep -q 'http://localhost:49374/auth/connect/testtoken' \
+  && printf '%s' "$out" | grep -q '^One-time links generated at ' \
+  && printf '%s' "$out" | grep -q 'all rows share one token and expire in 5 minutes\.' \
   && ! printf '%s' "$out" | grep -q 'Local' \
   && ! printf '%s' "$out" | grep -q '^  ' \
   && [ "$(printf '%s\n' "$out" | grep -c 'http://localhost:49374/auth/connect/testtoken')" -eq 1 ] \
@@ -178,6 +181,34 @@ if [ "$rc" -eq 0 ] \
   ok "--local ignores ambient proxies and stays read-only"
 else
   bad "--local proxy/read-only regression (rc=$rc, stderr=$(cat "$ERR"))"
+fi
+
+# --- one-time token is not consumed by oc-pair's own probes ---
+LOG_OC="$WORK/noconsume-oc.log"; LOG_CURL="$WORK/noconsume-curl.log"; ERR="$WORK/noconsume.err"
+: > "$LOG_OC"; : > "$LOG_CURL"; : > "$ERR"
+out=$(env PATH="$STUB_ALL" STUB_OC_LOG="$LOG_OC" STUB_CURL_LOG="$LOG_CURL" \
+  "$TARGET" --local 2>"$ERR"); rc=$?
+if [ "$rc" -eq 0 ] \
+  && [ "$(grep -c '^pair$' "$LOG_OC")" -eq 1 ] \
+  && [ -s "$LOG_CURL" ] \
+  && ! grep -q '/auth/connect' "$LOG_CURL" \
+  && ! grep -q 'testtoken' "$LOG_CURL" \
+  && printf '%s' "$out" | grep -q 'http://localhost:49374/auth/connect/testtoken'; then
+  ok "pairing token issued once and never touched by reachability probes"
+else
+  bad "token consumption regression (rc=$rc, pair_calls=$(grep -c '^pair$' "$LOG_OC"), stderr=$(cat "$ERR"))"
+fi
+
+# --- expiry minutes are parsed from opencode pair output ---
+PAIR_TTL_10=$(printf 'Open a link to connect. Links work once and expire in 10 minutes.\nhttp://127.0.0.1:49374/auth/connect/testtoken')
+out=$(env PATH="$STUB_ALL" STUB_OC_PAIR_OUT="$PAIR_TTL_10" \
+  "$TARGET" --local --mask 2>"$WORK/ttl10.err"); rc=$?
+if [ "$rc" -eq 0 ] \
+  && printf '%s' "$out" | grep -q '^One-time links generated at ' \
+  && printf '%s' "$out" | grep -q 'all rows share one token and expire in 10 minutes\.'; then
+  ok "closing note reports the parsed token lifetime"
+else
+  bad "token lifetime parse (rc=$rc, stderr=$(cat "$WORK/ttl10.err"))"
 fi
 
 # --- --mask redacts the token in printed links ---
